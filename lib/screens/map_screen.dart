@@ -279,11 +279,10 @@ class MapScreenState extends State<MapScreen> {
       }
     } else {
       layers.add(TileLayer(
-        urlTemplate: style == 'day'
-            ? 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png'
-            : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-        subdomains: const ['a', 'b', 'c', 'd'],
+        urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
         userAgentPackageName: 'com.hartamea.hartamea',
+        maxNativeZoom: 19,
+        tileBuilder: style == 'day' ? null : darkModeTileBuilder,
       ));
     }
     return layers;
@@ -587,7 +586,7 @@ class MapScreenState extends State<MapScreen> {
               alignment: AttributionAlignment.bottomLeft,
               showFlutterMapAttribution: false,
               attributions: [
-                TextSourceAttribution(AppConfig.hasTomTom ? '© TomTom' : '© OpenStreetMap, © CARTO'),
+                TextSourceAttribution(AppConfig.hasTomTom ? '© TomTom' : '© OpenStreetMap'),
               ],
             ),
           ],
