@@ -1,0 +1,392 @@
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:http/http.dart' as http;
+import 'package:latlong2/latlong.dart';
+
+import '../core/config.dart';
+import '../core/models.dart';
+
+const _dist = Distance();
+
+double meters(LatLng a, LatLng b) => _dist.as(LengthUnit.Meter, a, b);
+
+List<double> cumulativeOf(List<LatLng> pts) {
+  final out = <double>[0];
+  for (var k = 1; k < pts.length; k++) {
+    out.add(out.last + meters(pts[k - 1], pts[k]));
+  }
+  return out;
+}
+
+/// Categoriile de puncte de interes pe care le oferă TomTom gratuit.
+class PoiCategory {
+  final String label;
+  final int id;
+  final String icon;
+  const PoiCategory(this.label, this.id, this.icon);
+}
+
+const poiCategories = <PoiCategory>[
+  PoiCategory('Benzinării', 7311, 'fuel'),
+  PoiCategory('Încărcare EV', 7309, 'ev'),
+  PoiCategory('Parcări', 7369, 'parking'),
+  PoiCategory('Gări', 7380, 'train'),
+  PoiCategory('Stații bus', 9942, 'bus'),
+  PoiCategory('Parcări camioane', 7358, 'truck'),
+  PoiCategory('Spălătorii auto', 9155, 'wash'),
+  PoiCategory('Service auto', 7310, 'repair'),
+  PoiCategory('Dealeri auto', 9910, 'dealer'),
+  PoiCategory('Restaurante', 7315, 'food'),
+  PoiCategory('Hoteluri', 7314, 'hotel'),
+  PoiCategory('Farmacii', 7326, 'pharmacy'),
+];
+
+class GeoApi {
+  static const _ua = {'User-Agent': 'HartaMea/0.1 (Android; colegi)'};
+
+  static String get _key => AppConfig.tomtomKey;
+
+  static Future<Map<String, dynamic>?> _get(Uri uri) async {
+    try {
+      final r = await http.get(uri, headers: _ua).timeout(const Duration(seconds: 15));
+      if (r.statusCode != 200) return null;
+      return jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------- căutare
+
+  static Future<List<Spot>> search(String query, {LatLng? near}) async {
+    final q = query.trim();
+    if (q.length < 2) return [];
+    if (AppConfig.hasTomTom) {
+      final params = {
+        'key': _key,
+        'limit': '10',
+        'language': 'de-DE',
+        'typeahead': 'true',
+        if (near != null) 'lat': '${near.latitude}',
+        if (near != null) 'lon': '${near.longitude}',
+      };
+      final j = await _get(Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(q)}.json', params));
+      if (j != null) return _tomtomResults(j);
+    }
+    return _photon(q, near: near);
+  }
+
+  static Future<List<Spot>> nearbyCategory(PoiCategory cat, LatLng near, {int radius = 15000}) async {
+    if (!AppConfig.hasTomTom) return _photon(cat.label, near: near);
+    final j = await _get(Uri.https('api.tomtom.com', '/search/2/nearbySearch/.json', {
+      'key': _key,
+      'lat': '${near.latitude}',
+      'lon': '${near.longitude}',
+      'radius': '$radius',
+      'categorySet': '${cat.id}',
+      'limit': '25',
+      'language': 'de-DE',
+    }));
+    if (j == null) return [];
+    return _tomtomResults(j);
+  }
+
+  /// Caută de-a lungul traseului (ex: benzinării pe drum).
+  static Future<List<Spot>> alongRoute(PoiCategory cat, List<LatLng> route) async {
+    if (!AppConfig.hasTomTom || route.length < 2) return [];
+    final step = math.max(1, route.length ~/ 120);
+    final pts = <Map<String, double>>[];
+    for (var k = 0; k < route.length; k += step) {
+      pts.add({'lat': route[k].latitude, 'lon': route[k].longitude});
+    }
+    pts.add({'lat': route.last.latitude, 'lon': route.last.longitude});
+    try {
+      final uri = Uri.https('api.tomtom.com', '/search/2/searchAlongRoute/${Uri.encodeComponent(cat.label)}.json', {
+        'key': _key,
+        'maxDetourTime': '600',
+        'categorySet': '${cat.id}',
+        'limit': '20',
+      });
+      final r = await http
+          .post(uri,
+              headers: {..._ua, 'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'route': {'points': pts}
+              }))
+          .timeout(const Duration(seconds: 15));
+      if (r.statusCode != 200) return [];
+      return _tomtomResults(jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>);
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static List<Spot> _tomtomResults(Map<String, dynamic> j) {
+    final res = (j['results'] as List?) ?? [];
+    return res.map((e) {
+      final m = Map<String, dynamic>.from(e as Map);
+      final poi = m['poi'] as Map?;
+      final addr = (m['address'] as Map?) ?? {};
+      final pos = m['position'] as Map;
+      final free = (addr['freeformAddress'] ?? '') as String;
+      final name = (poi?['name'] as String?) ?? free;
+      final cats = (poi?['categories'] as List?)?.cast<String>() ?? const [];
+      return Spot(
+        name,
+        poi != null ? free : '${addr['municipality'] ?? ''} ${addr['country'] ?? ''}'.trim(),
+        LatLng((pos['lat'] as num).toDouble(), (pos['lon'] as num).toDouble()),
+        category: cats.isNotEmpty ? cats.first : '',
+        distanceMeters: (m['dist'] as num?)?.toDouble(),
+      );
+    }).toList();
+  }
+
+  static Future<List<Spot>> _photon(String q, {LatLng? near}) async {
+    final j = await _get(Uri.https('photon.komoot.io', '/api/', {
+      'q': q,
+      'limit': '10',
+      if (near != null) 'lat': '${near.latitude}',
+      if (near != null) 'lon': '${near.longitude}',
+    }));
+    if (j == null) return [];
+    final feats = (j['features'] as List?) ?? [];
+    return feats.map((f) {
+      final p = Map<String, dynamic>.from((f as Map)['properties'] as Map);
+      final c = (f['geometry'] as Map)['coordinates'] as List;
+      final street = [p['street'], p['housenumber']].where((e) => e != null).join(' ');
+      final city = [p['postcode'], p['city'] ?? p['town'] ?? p['village']].where((e) => e != null).join(' ');
+      final addr = [street, city, p['country']].where((e) => e != null && '$e'.isNotEmpty).join(', ');
+      return Spot((p['name'] ?? street).toString(), addr,
+          LatLng((c[1] as num).toDouble(), (c[0] as num).toDouble()));
+    }).where((s) => s.name.isNotEmpty).toList();
+  }
+
+  static Future<String> reverse(LatLng p) async {
+    if (AppConfig.hasTomTom) {
+      final j = await _get(Uri.https(
+          'api.tomtom.com', '/search/2/reverseGeocode/${p.latitude},${p.longitude}.json', {'key': _key, 'language': 'de-DE'}));
+      final a = (j?['addresses'] as List?);
+      if (a != null && a.isNotEmpty) {
+        return ((a.first as Map)['address'] as Map)['freeformAddress']?.toString() ?? '';
+      }
+    }
+    final j = await _get(Uri.https('photon.komoot.io', '/reverse', {'lat': '${p.latitude}', 'lon': '${p.longitude}'}));
+    final f = (j?['features'] as List?);
+    if (f == null || f.isEmpty) return '';
+    final pr = (f.first as Map)['properties'] as Map;
+    return [
+      [pr['street'], pr['housenumber']].where((e) => e != null).join(' '),
+      [pr['postcode'], pr['city']].where((e) => e != null).join(' ')
+    ].where((e) => e.isNotEmpty).join(', ');
+  }
+
+  // ---------------------------------------------------------------- trasee
+
+  static Future<List<RouteOption>> routes(LatLng from, LatLng to, {double? heading}) async {
+    if (AppConfig.hasTomTom) {
+      final r = await _tomtomRoutes(from, to, 'ro-RO', heading) ?? await _tomtomRoutes(from, to, 'en-GB', heading);
+      if (r != null && r.isNotEmpty) return r;
+    }
+    return _osrmRoutes(from, to);
+  }
+
+  static Future<List<RouteOption>?> _tomtomRoutes(LatLng a, LatLng b, String lang, double? heading) async {
+    final avoid = <String>[
+      if (AppConfig.avoidTolls) 'avoid=tollRoads',
+      if (AppConfig.avoidFerries) 'avoid=ferries',
+      if (AppConfig.avoidMotorways) 'avoid=motorways',
+    ];
+    final base = 'https://api.tomtom.com/routing/1/calculateRoute/'
+        '${a.latitude},${a.longitude}:${b.latitude},${b.longitude}/json';
+    final q = [
+      'key=$_key',
+      'traffic=true',
+      'maxAlternatives=2',
+      'instructionsType=text',
+      'language=$lang',
+      'routeRepresentation=polyline',
+      'computeTravelTimeFor=all',
+      'sectionType=traffic',
+      if (heading != null && heading >= 0) 'vehicleHeading=${heading.round() % 360}',
+      ...avoid,
+    ].join('&');
+    final j = await _get(Uri.parse('$base?$q'));
+    if (j == null) return null;
+    final routes = (j['routes'] as List?) ?? [];
+    final out = <RouteOption>[];
+    for (var idx = 0; idx < routes.length; idx++) {
+      final r = Map<String, dynamic>.from(routes[idx] as Map);
+      final sum = r['summary'] as Map;
+      final pts = <LatLng>[];
+      for (final leg in (r['legs'] as List)) {
+        for (final p in ((leg as Map)['points'] as List)) {
+          pts.add(LatLng(((p as Map)['latitude'] as num).toDouble(), (p['longitude'] as num).toDouble()));
+        }
+      }
+      final instr = ((r['guidance'] as Map?)?['instructions'] as List?) ?? [];
+      final man = instr.map((e) {
+        final m = e as Map;
+        final pt = m['point'] as Map;
+        return Maneuver(
+          (m['message'] ?? '').toString(),
+          LatLng((pt['latitude'] as num).toDouble(), (pt['longitude'] as num).toDouble()),
+          ((m['routeOffsetInMeters'] ?? 0) as num).toDouble(),
+          kind: (m['maneuver'] ?? '').toString(),
+        );
+      }).toList();
+      out.add(RouteOption(
+        points: pts,
+        lengthMeters: ((sum['lengthInMeters'] ?? 0) as num).toDouble(),
+        travelSeconds: ((sum['travelTimeInSeconds'] ?? 0) as num).toInt(),
+        trafficDelaySeconds: ((sum['trafficDelayInSeconds'] ?? 0) as num).toInt(),
+        maneuvers: man,
+        cumulative: cumulativeOf(pts),
+        hasTraffic: true,
+        label: idx == 0 ? 'Cel mai rapid' : 'Alternativă $idx',
+      ));
+    }
+    return out;
+  }
+
+  static Future<List<RouteOption>> _osrmRoutes(LatLng a, LatLng b) async {
+    final j = await _get(Uri.https('router.project-osrm.org',
+        '/route/v1/driving/${a.longitude},${a.latitude};${b.longitude},${b.latitude}', {
+      'alternatives': '2',
+      'overview': 'full',
+      'geometries': 'geojson',
+      'steps': 'true',
+    }));
+    if (j == null) return [];
+    final routes = (j['routes'] as List?) ?? [];
+    final out = <RouteOption>[];
+    for (var idx = 0; idx < routes.length; idx++) {
+      final r = routes[idx] as Map;
+      final coords = (r['geometry'] as Map)['coordinates'] as List;
+      final pts = coords.map((c) => LatLng(((c as List)[1] as num).toDouble(), (c[0] as num).toDouble())).toList();
+      final cum = cumulativeOf(pts);
+      final man = <Maneuver>[];
+      var offset = 0.0;
+      for (final leg in (r['legs'] as List)) {
+        for (final s in ((leg as Map)['steps'] as List)) {
+          final st = s as Map;
+          final m = st['maneuver'] as Map;
+          final loc = m['location'] as List;
+          man.add(Maneuver(
+            _osrmText((m['type'] ?? '').toString(), (m['modifier'] ?? '').toString(), (st['name'] ?? '').toString()),
+            LatLng((loc[1] as num).toDouble(), (loc[0] as num).toDouble()),
+            offset,
+            kind: (m['type'] ?? '').toString(),
+          ));
+          offset += ((st['distance'] ?? 0) as num).toDouble();
+        }
+      }
+      out.add(RouteOption(
+        points: pts,
+        lengthMeters: ((r['distance'] ?? 0) as num).toDouble(),
+        travelSeconds: ((r['duration'] ?? 0) as num).toInt(),
+        trafficDelaySeconds: 0,
+        maneuvers: man,
+        cumulative: cum,
+        hasTraffic: false,
+        label: idx == 0 ? 'Cel mai rapid' : 'Alternativă $idx',
+      ));
+    }
+    return out;
+  }
+
+  static String _osrmText(String type, String mod, String road) {
+    final on = road.isNotEmpty ? ' pe $road' : '';
+    final dir = switch (mod) {
+      'left' => 'la stânga',
+      'right' => 'la dreapta',
+      'slight left' => 'ușor la stânga',
+      'slight right' => 'ușor la dreapta',
+      'sharp left' => 'brusc la stânga',
+      'sharp right' => 'brusc la dreapta',
+      'uturn' => 'întoarceți',
+      _ => 'înainte',
+    };
+    return switch (type) {
+      'depart' => 'Porniți$on',
+      'arrive' => 'Ați ajuns la destinație',
+      'roundabout' || 'rotary' => 'Intrați în sensul giratoriu$on',
+      'merge' => 'Încadrați-vă $dir$on',
+      'on ramp' => 'Luați bretelele de acces $dir$on',
+      'off ramp' => 'Ieșiți $dir$on',
+      'fork' => 'Țineți $dir$on',
+      'continue' || 'new name' => 'Continuați$on',
+      _ => mod == 'uturn' ? 'Întoarceți$on' : 'Virați $dir$on',
+    };
+  }
+
+  // ---------------------------------------------------------------- trafic
+
+  static Future<List<Incident>> incidents(LatLng sw, LatLng ne) async {
+    if (!AppConfig.hasTomTom) return [];
+    // TomTom acceptă zone de max ~10.000 km²; strângem la nevoie.
+    var s = sw, n = ne;
+    final area = meters(LatLng(s.latitude, s.longitude), LatLng(s.latitude, n.longitude)) *
+        meters(LatLng(s.latitude, s.longitude), LatLng(n.latitude, s.longitude)) /
+        1e6;
+    if (area > 9000) {
+      final c = LatLng((s.latitude + n.latitude) / 2, (s.longitude + n.longitude) / 2);
+      s = LatLng(c.latitude - 0.4, c.longitude - 0.6);
+      n = LatLng(c.latitude + 0.4, c.longitude + 0.6);
+    }
+    const fields =
+        '{incidents{type,geometry{type,coordinates},properties{iconCategory,magnitudeOfDelay,events{description},from,to,delay}}}';
+    final j = await _get(Uri.https('api.tomtom.com', '/traffic/services/5/incidentDetails', {
+      'key': _key,
+      'bbox': '${s.longitude},${s.latitude},${n.longitude},${n.latitude}',
+      'fields': fields,
+      'language': 'en-GB',
+      'timeValidityFilter': 'present',
+    }));
+    final list = (j?['incidents'] as List?) ?? [];
+    final out = <Incident>[];
+    for (final e in list) {
+      final m = e as Map;
+      final g = m['geometry'] as Map;
+      final coords = g['coordinates'] as List;
+      List first;
+      if (g['type'] == 'Point') {
+        first = coords;
+      } else {
+        first = coords.isNotEmpty ? coords.first as List : const [0, 0];
+      }
+      final pr = m['properties'] as Map;
+      final ev = (pr['events'] as List?) ?? [];
+      final cat = ((pr['iconCategory'] ?? 0) as num).toInt();
+      out.add(Incident(
+        LatLng((first[1] as num).toDouble(), (first[0] as num).toDouble()),
+        _incidentTitle(cat, ev.isNotEmpty ? ((ev.first as Map)['description'] ?? '').toString() : ''),
+        from: (pr['from'] ?? '').toString(),
+        to: (pr['to'] ?? '').toString(),
+        delaySeconds: ((pr['delay'] ?? 0) as num).toInt(),
+        category: cat,
+        magnitude: ((pr['magnitudeOfDelay'] ?? 0) as num).toInt(),
+      ));
+    }
+    return out;
+  }
+
+  static String _incidentTitle(int cat, String desc) {
+    final ro = switch (cat) {
+      1 => 'Accident',
+      2 => 'Ceață',
+      3 => 'Condiții periculoase',
+      4 => 'Ploaie',
+      5 => 'Polei',
+      6 => 'Ambuteiaj',
+      7 => 'Bandă închisă',
+      8 => 'Drum închis',
+      9 => 'Lucrări',
+      10 => 'Vânt',
+      11 => 'Inundație',
+      14 => 'Vehicul defect',
+      _ => 'Incident',
+    };
+    return desc.isEmpty ? ro : '$ro · $desc';
+  }
+}

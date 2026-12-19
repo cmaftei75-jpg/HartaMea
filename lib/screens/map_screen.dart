@@ -1,0 +1,1047 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+
+import '../core/config.dart';
+import '../core/models.dart';
+import '../core/store.dart';
+import '../core/theme.dart';
+import '../services/geo_api.dart';
+import '../services/location.dart';
+import '../services/navigator.dart';
+import '../widgets/map_pins.dart';
+import 'place_editor.dart';
+import 'search_screen.dart';
+
+/// Ecranul principal: harta, căutarea, traseele și navigația.
+class MapScreen extends StatefulWidget {
+  const MapScreen({super.key});
+
+  static final GlobalKey<MapScreenState> globalKey = GlobalKey<MapScreenState>();
+
+  @override
+  State<MapScreen> createState() => MapScreenState();
+}
+
+class MapScreenState extends State<MapScreen> {
+  final _map = MapController();
+  bool _ready = false;
+  bool _follow = true;
+
+  Spot? _target;
+  List<RouteOption> _options = [];
+  int _chosen = 0;
+  bool _loadingRoutes = false;
+
+  List<Incident> _incidents = [];
+  List<Spot> _pois = [];
+  PoiCategory? _poiCat;
+  Timer? _incTimer;
+  Timer? _cameraDebounce;
+
+  LocationHub get loc => LocationHub.i;
+  TurnByTurn get nav => TurnByTurn.i;
+
+  static const _fallbackCenter = LatLng(48.8586, 8.2073); // Rastatt
+
+  @override
+  void initState() {
+    super.initState();
+    loc.addListener(_onLocation);
+    nav.addListener(_rebuild);
+    Store.i.addListener(_rebuild);
+    _incTimer = Timer.periodic(const Duration(minutes: 3), (_) => _loadIncidents());
+  }
+
+  @override
+  void dispose() {
+    loc.removeListener(_onLocation);
+    nav.removeListener(_rebuild);
+    Store.i.removeListener(_rebuild);
+    _incTimer?.cancel();
+    _cameraDebounce?.cancel();
+    super.dispose();
+  }
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  void _onLocation() {
+    if (!mounted) return;
+    final here = loc.here;
+    if (here != null && _ready && (_follow || nav.active)) {
+      final z = nav.active ? _navZoom() : math.max(_map.camera.zoom, 14.0);
+      if (nav.active && loc.heading >= 0) {
+        _map.moveAndRotate(_ahead(here, loc.heading), z, -loc.heading);
+      } else {
+        _map.move(here, z);
+      }
+    }
+    setState(() {});
+  }
+
+  double _navZoom() {
+    final v = loc.speedKmh;
+    if (v > 100) return 14.2;
+    if (v > 60) return 15.2;
+    return 16.4;
+  }
+
+  /// Ținem mașina în treimea de jos a ecranului în timpul navigației.
+  LatLng _ahead(LatLng p, double heading) {
+    final d = loc.speedKmh > 60 ? 260.0 : 120.0;
+    return const Distance().offset(p, d, heading);
+  }
+
+  // ------------------------------------------------------------ acțiuni publice
+
+  void focus(LatLng p, {double zoom = 15}) {
+    _follow = false;
+    if (_ready) _map.move(p, zoom);
+  }
+
+  Future<void> planTo(Spot s) async {
+    setState(() {
+      _target = s;
+      _options = [];
+      _chosen = 0;
+      _pois = [];
+      _poiCat = null;
+    });
+    focus(s.point);
+  }
+
+  // ------------------------------------------------------------ trasee
+
+  Future<void> _computeRoutes() async {
+    final t = _target;
+    final here = loc.here;
+    if (t == null) return;
+    if (here == null) {
+      _toast('Aștept locația GPS…');
+      return;
+    }
+    setState(() => _loadingRoutes = true);
+    final opts = await GeoApi.routes(here, t.point, heading: loc.heading);
+    if (!mounted) return;
+    setState(() {
+      _options = opts;
+      _chosen = 0;
+      _loadingRoutes = false;
+    });
+    if (opts.isEmpty) {
+      _toast('Nu am putut calcula traseul. Verifică internetul.');
+      return;
+    }
+    final all = opts.expand((o) => o.points).toList();
+    _follow = false;
+    _map.fitCamera(CameraFit.bounds(
+      bounds: LatLngBounds.fromPoints(all),
+      padding: const EdgeInsets.fromLTRB(40, 140, 40, 330),
+    ));
+  }
+
+  Future<void> _startNav() async {
+    final t = _target;
+    if (t == null || _options.isEmpty) return;
+    HapticFeedback.mediumImpact();
+    _follow = true;
+    await nav.start(t, _options[_chosen]);
+    setState(() {
+      _options = [];
+    });
+  }
+
+  void _endNav() {
+    nav.stop();
+    _map.rotate(0);
+    setState(() {
+      _target = null;
+    });
+  }
+
+  void _clearTarget() {
+    setState(() {
+      _target = null;
+      _options = [];
+    });
+  }
+
+  // ------------------------------------------------------------ trafic & POI
+
+  Future<void> _loadIncidents() async {
+    if (!_ready || !AppConfig.incidentsOn || !AppConfig.hasTomTom) {
+      if (_incidents.isNotEmpty) setState(() => _incidents = []);
+      return;
+    }
+    final b = _map.camera.visibleBounds;
+    final inc = await GeoApi.incidents(b.southWest, b.northEast);
+    if (mounted) setState(() => _incidents = inc);
+  }
+
+  Future<void> _showCategory(PoiCategory c) async {
+    if (_poiCat == c) {
+      setState(() {
+        _poiCat = null;
+        _pois = [];
+      });
+      return;
+    }
+    setState(() => _poiCat = c);
+    List<Spot> res;
+    final route = nav.active ? nav.route : (_options.isNotEmpty ? _options[_chosen] : null);
+    if (route != null) {
+      res = await GeoApi.alongRoute(c, route.points);
+    } else {
+      final center = _ready ? _map.camera.center : (loc.here ?? _fallbackCenter);
+      res = await GeoApi.nearbyCategory(c, center);
+    }
+    if (!mounted || _poiCat != c) return;
+    setState(() => _pois = res);
+    if (res.isEmpty) {
+      _toast('Nimic găsit în zonă.');
+    } else if (!nav.active) {
+      _follow = false;
+      _map.fitCamera(CameraFit.bounds(
+        bounds: LatLngBounds.fromPoints([...res.map((e) => e.point), if (loc.here != null) loc.here!]),
+        padding: const EdgeInsets.fromLTRB(50, 170, 50, 120),
+      ));
+    }
+  }
+
+  // ------------------------------------------------------------ raportare
+
+  Future<void> _report(LatLng p) async {
+    HapticFeedback.selectionClick();
+    final choice = await showModalBottomSheet<Object>(
+      context: context,
+      builder: (ctx) => _ReportSheet(point: p),
+    );
+    if (!mounted || choice == null) return;
+    if (choice is AlertKind) {
+      Store.i.addAlert(RoadAlert(
+        id: newId(),
+        kind: choice,
+        point: p,
+        by: AppConfig.driverName,
+        at: DateTime.now(),
+      ));
+      _toast('${choice.label} raportat. Dispare singur după ${_hours(choice.lifetime)}.');
+    } else if (choice == 'place') {
+      final addr = await GeoApi.reverse(p);
+      if (!mounted) return;
+      await PlaceEditor.open(context, SavedPlace(id: newId(), name: '', address: addr, point: p, by: AppConfig.driverName));
+    } else if (choice == 'go') {
+      final addr = await GeoApi.reverse(p);
+      await planTo(Spot(addr.isEmpty ? 'Punct pe hartă' : addr, '', p));
+      await _computeRoutes();
+    }
+  }
+
+  String _hours(Duration d) => d.inHours >= 48 ? '${d.inDays} zile' : (d.inHours == 1 ? 'o oră' : '${d.inHours} ore');
+
+  void _toast(String s) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(s)));
+  }
+
+  // ------------------------------------------------------------ UI
+
+  List<Widget> _tileLayers() {
+    final key = AppConfig.tomtomKey;
+    final style = AppConfig.mapStyle;
+    final layers = <Widget>[];
+    if (key.isNotEmpty) {
+      final url = switch (style) {
+        'sat' => 'https://api.tomtom.com/map/1/tile/sat/main/{z}/{x}/{y}.jpg?key=$key',
+        'day' => 'https://api.tomtom.com/map/1/tile/basic/main/{z}/{x}/{y}.png?key=$key&tileSize=256',
+        _ => 'https://api.tomtom.com/map/1/tile/basic/night/{z}/{x}/{y}.png?key=$key&tileSize=256',
+      };
+      layers.add(TileLayer(urlTemplate: url, userAgentPackageName: 'com.hartamea.hartamea', maxNativeZoom: style == 'sat' ? 19 : 22));
+      if (style == 'sat') {
+        layers.add(TileLayer(
+          urlTemplate: 'https://api.tomtom.com/map/1/tile/hybrid/main/{z}/{x}/{y}.png?key=$key&tileSize=256',
+          userAgentPackageName: 'com.hartamea.hartamea',
+        ));
+      }
+      if (AppConfig.trafficOn) {
+        layers.add(TileLayer(
+          urlTemplate:
+              'https://api.tomtom.com/traffic/map/4/tile/flow/${style == 'day' ? 'relative0' : 'relative0-dark'}/{z}/{x}/{y}.png?key=$key&thickness=6',
+          userAgentPackageName: 'com.hartamea.hartamea',
+        ));
+      }
+    } else {
+      layers.add(TileLayer(
+        urlTemplate: style == 'day'
+            ? 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png'
+            : 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+        subdomains: const ['a', 'b', 'c', 'd'],
+        userAgentPackageName: 'com.hartamea.hartamea',
+      ));
+    }
+    return layers;
+  }
+
+  List<Polyline> _lines() {
+    final out = <Polyline>[];
+    for (final r in Store.i.rides) {
+      if (r.path.length > 1) {
+        out.add(Polyline(points: r.path, strokeWidth: 3, color: HM.crew.withValues(alpha: 0.55)));
+      }
+    }
+    if (!nav.active) {
+      for (var k = 0; k < _options.length; k++) {
+        if (k == _chosen) continue;
+        out.add(Polyline(
+          points: _options[k].points,
+          strokeWidth: 6,
+          color: HM.altRoute,
+          borderStrokeWidth: 2,
+          borderColor: HM.asphalt,
+        ));
+      }
+      if (_options.isNotEmpty) {
+        out.add(Polyline(
+          points: _options[_chosen].points,
+          strokeWidth: 7,
+          color: HM.signal,
+          borderStrokeWidth: 2.5,
+          borderColor: HM.signalDeep,
+        ));
+      }
+    } else if (nav.route != null) {
+      out.add(Polyline(
+        points: nav.route!.points,
+        strokeWidth: 9,
+        color: HM.signal,
+        borderStrokeWidth: 3,
+        borderColor: HM.signalDeep,
+      ));
+    }
+    return out;
+  }
+
+  List<Marker> _markers() {
+    final m = <Marker>[];
+    for (final r in Store.i.rides) {
+      m.add(Marker(point: r.from.point, width: 22, height: 22, child: const RideDot(start: true)));
+      m.add(Marker(point: r.to.point, width: 22, height: 22, child: const RideDot(start: false)));
+    }
+    for (final p in Store.i.places) {
+      m.add(Marker(
+        point: p.point,
+        width: 40,
+        height: 46,
+        alignment: Alignment.topCenter,
+        child: GestureDetector(onTap: () => _openPlace(p), child: const PlacePin()),
+      ));
+    }
+    for (final i in _incidents) {
+      m.add(Marker(
+        point: i.point,
+        width: 30,
+        height: 30,
+        child: GestureDetector(onTap: () => _showIncident(i), child: RoundBadge(icon: i.icon, color: i.color, size: 30)),
+      ));
+    }
+    for (final a in Store.i.alerts) {
+      m.add(Marker(
+        point: a.point,
+        width: 36,
+        height: 36,
+        child: GestureDetector(onTap: () => _showAlert(a), child: RoundBadge(icon: a.kind.icon, color: a.kind.color, size: 36)),
+      ));
+    }
+    for (final s in _pois) {
+      m.add(Marker(
+        point: s.point,
+        width: 32,
+        height: 32,
+        child: GestureDetector(
+          onTap: () => planTo(s),
+          child: RoundBadge(icon: poiIcon(_poiCat?.icon ?? ''), color: HM.info, size: 32),
+        ),
+      ));
+    }
+    if (_target != null && !nav.active) {
+      m.add(Marker(
+        point: _target!.point,
+        width: 44,
+        height: 52,
+        alignment: Alignment.topCenter,
+        child: const DestinationPin(),
+      ));
+    }
+    if (nav.active && nav.destination != null) {
+      m.add(Marker(point: nav.destination!.point, width: 44, height: 52, alignment: Alignment.topCenter, child: const DestinationPin()));
+    }
+    final here = loc.here;
+    if (here != null) {
+      m.add(Marker(
+        point: here,
+        width: 64,
+        height: 64,
+        rotate: false,
+        child: MePuck(heading: loc.heading, navigating: nav.active),
+      ));
+    }
+    return m;
+  }
+
+  void _openPlace(SavedPlace p) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => PlaceCard(
+        place: p,
+        onGo: () {
+          Navigator.pop(ctx);
+          planTo(Spot(p.name, p.address, p.point)).then((_) => _computeRoutes());
+        },
+        onEdit: () {
+          Navigator.pop(ctx);
+          PlaceEditor.open(context, p);
+        },
+      ),
+    );
+  }
+
+  void _showIncident(Incident i) {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(22, 0, 22, 28),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            RoundBadge(icon: i.icon, color: i.color, size: 40),
+            const SizedBox(width: 14),
+            Expanded(child: Text(i.title, style: Theme.of(ctx).textTheme.titleLarge)),
+          ]),
+          const SizedBox(height: 14),
+          if (i.from.isNotEmpty || i.to.isNotEmpty) Text('${i.from}  →  ${i.to}', style: Theme.of(ctx).textTheme.bodyMedium),
+          if (i.delaySeconds > 0) ...[
+            const SizedBox(height: 6),
+            Text('Întârziere: +${fmtDuration(i.delaySeconds)}', style: const TextStyle(color: HM.jam, fontWeight: FontWeight.w700)),
+          ],
+          const SizedBox(height: 6),
+          Text('Sursa: TomTom Traffic, live', style: Theme.of(ctx).textTheme.bodySmall),
+        ]),
+      ),
+    );
+  }
+
+  void _showAlert(RoadAlert a) {
+    final ago = DateTime.now().difference(a.at).inMinutes;
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(22, 0, 22, 28),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            RoundBadge(icon: a.kind.icon, color: a.kind.color, size: 40),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(a.kind.label, style: Theme.of(ctx).textTheme.titleLarge),
+                Text(
+                  '${a.by.isEmpty ? 'Raportat' : 'De la ${a.by}'} · acum ${ago < 60 ? '$ago min' : '${ago ~/ 60} h'}',
+                  style: Theme.of(ctx).textTheme.bodySmall,
+                ),
+              ]),
+            ),
+          ]),
+          if (a.note.isNotEmpty) ...[const SizedBox(height: 12), Text(a.note)],
+          const SizedBox(height: 18),
+          Row(children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  Store.i.removeAlert(a.id);
+                  Navigator.pop(ctx);
+                },
+                icon: const Icon(Icons.check_rounded),
+                label: const Text('Nu mai e acolo'),
+              ),
+            ),
+          ]),
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _openLayers() async {
+    await showModalBottomSheet(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, set) {
+        Widget style(String id, String label, IconData icon) {
+          final on = AppConfig.mapStyle == id;
+          return Expanded(
+            child: GestureDetector(
+              onTap: () {
+                AppConfig.mapStyle = id;
+                set(() {});
+                setState(() {});
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                height: 78,
+                decoration: BoxDecoration(
+                  color: on ? HM.signal.withValues(alpha: 0.14) : HM.surfaceHigh,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: on ? HM.signal : HM.line, width: on ? 1.6 : 1),
+                ),
+                child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  Icon(icon, color: on ? HM.signal : HM.textDim),
+                  const SizedBox(height: 6),
+                  Text(label, style: TextStyle(fontWeight: FontWeight.w700, color: on ? HM.signal : HM.text)),
+                ]),
+              ),
+            ),
+          );
+        }
+
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 26),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Hartă', style: Theme.of(ctx).textTheme.titleLarge),
+            const SizedBox(height: 14),
+            Row(children: [
+              style('night', 'Noapte', Icons.dark_mode_rounded),
+              const SizedBox(width: 10),
+              style('day', 'Zi', Icons.light_mode_rounded),
+              const SizedBox(width: 10),
+              style('sat', 'Satelit', Icons.satellite_alt_rounded),
+            ]),
+            const SizedBox(height: 10),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Trafic live'),
+              subtitle: const Text('Culori pe drumuri: verde, galben, roșu'),
+              value: AppConfig.trafficOn,
+              onChanged: (v) {
+                AppConfig.trafficOn = v;
+                set(() {});
+                setState(() {});
+              },
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Incidente TomTom'),
+              subtitle: const Text('Accidente, lucrări, drumuri închise'),
+              value: AppConfig.incidentsOn,
+              onChanged: (v) {
+                AppConfig.incidentsOn = v;
+                set(() {});
+                _loadIncidents();
+              },
+            ),
+            if (!AppConfig.hasTomTom)
+              const Padding(
+                padding: EdgeInsets.only(top: 6),
+                child: Text('Adaugă cheia TomTom în Setări ca să pornești traficul.',
+                    style: TextStyle(color: HM.jam, fontSize: 12.5)),
+              ),
+          ]),
+        );
+      }),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final top = MediaQuery.of(context).padding.top;
+    final navigating = nav.active;
+    return Scaffold(
+      body: Stack(children: [
+        FlutterMap(
+          mapController: _map,
+          options: MapOptions(
+            initialCenter: loc.here ?? _fallbackCenter,
+            initialZoom: 13,
+            minZoom: 3,
+            maxZoom: 19,
+            backgroundColor: HM.asphalt,
+            onMapReady: () {
+              _ready = true;
+              _loadIncidents();
+            },
+            onLongPress: (_, p) => _report(p),
+            onPositionChanged: (camera, hasGesture) {
+              if (hasGesture && _follow && !navigating) setState(() => _follow = false);
+              _cameraDebounce?.cancel();
+              _cameraDebounce = Timer(const Duration(milliseconds: 900), _loadIncidents);
+            },
+          ),
+          children: [
+            ..._tileLayers(),
+            PolylineLayer(polylines: _lines()),
+            MarkerLayer(markers: _markers(), rotate: true),
+            RichAttributionWidget(
+              alignment: AttributionAlignment.bottomLeft,
+              showFlutterMapAttribution: false,
+              attributions: [
+                TextSourceAttribution(AppConfig.hasTomTom ? '© TomTom' : '© OpenStreetMap, © CARTO'),
+              ],
+            ),
+          ],
+        ),
+
+        // Bara de sus
+        if (!navigating)
+          Positioned(
+            left: 14,
+            right: 14,
+            top: top + 10,
+            child: Column(children: [
+              _SearchPill(
+                onTap: () async {
+                  final s = await SearchScreen.pick(context);
+                  if (s != null) {
+                    await planTo(s);
+                    await _computeRoutes();
+                  }
+                },
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                height: 36,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: poiCategories.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (_, k) {
+                    final c = poiCategories[k];
+                    final on = _poiCat == c;
+                    return _Chip(label: c.label, icon: poiIcon(c.icon), on: on, onTap: () => _showCategory(c));
+                  },
+                ),
+              ),
+            ]),
+          ),
+
+        if (navigating) Positioned(left: 12, right: 12, top: top + 8, child: _NavBanner(nav: nav)),
+
+        // Butoane dreapta
+        Positioned(
+          right: 14,
+          bottom: (_target != null && !navigating) ? 300 : (navigating ? 140 : 28),
+          child: Column(children: [
+            _RoundBtn(icon: Icons.layers_rounded, onTap: _openLayers),
+            const SizedBox(height: 10),
+            _RoundBtn(
+              icon: Icons.campaign_rounded,
+              color: HM.jam,
+              onTap: () => _report(loc.here ?? (_ready ? _map.camera.center : _fallbackCenter)),
+            ),
+            const SizedBox(height: 10),
+            _RoundBtn(
+              icon: _follow ? Icons.navigation_rounded : Icons.my_location_rounded,
+              color: _follow ? HM.signal : HM.text,
+              onTap: () {
+                setState(() => _follow = true);
+                if (loc.here != null) _map.move(loc.here!, math.max(_map.camera.zoom, 15));
+                if (!navigating) _map.rotate(0);
+              },
+            ),
+          ]),
+        ),
+
+        if (loc.speedKmh > 3)
+          Positioned(left: 14, bottom: navigating ? 140 : 28, child: _Speed(kmh: loc.speedKmh)),
+
+        // Panouri de jos
+        if (_target != null && !navigating)
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: _RoutePanel(
+              target: _target!,
+              options: _options,
+              chosen: _chosen,
+              loading: _loadingRoutes,
+              onChoose: (k) => setState(() => _chosen = k),
+              onRoutes: _computeRoutes,
+              onStart: _startNav,
+              onClose: _clearTarget,
+              onSave: () => PlaceEditor.open(
+                context,
+                SavedPlace(id: newId(), name: _target!.name, address: _target!.address, point: _target!.point, by: AppConfig.driverName),
+              ),
+            ),
+          ),
+
+        if (navigating) Align(alignment: Alignment.bottomCenter, child: _NavFooter(nav: nav, onEnd: _endNav)),
+      ]),
+    );
+  }
+}
+
+// ======================================================================== widgets
+
+class _SearchPill extends StatelessWidget {
+  final VoidCallback onTap;
+  const _SearchPill({required this.onTap});
+  @override
+  Widget build(BuildContext context) {
+    final name = AppConfig.driverName;
+    return Material(
+      color: HM.surface,
+      elevation: 10,
+      shadowColor: Colors.black54,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: onTap,
+        child: Container(
+          height: 56,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: HM.line)),
+          child: Row(children: [
+            const Icon(Icons.search_rounded, color: HM.signal),
+            const SizedBox(width: 12),
+            const Expanded(
+              child: Text('Unde mergi?', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: HM.textDim)),
+            ),
+            Initials(name: name.isEmpty ? '?' : name, color: HM.signal, size: 34),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+class _Chip extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final bool on;
+  final VoidCallback onTap;
+  const _Chip({required this.label, required this.icon, required this.on, required this.onTap});
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: on ? HM.info : HM.surface.withValues(alpha: 0.94),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: on ? HM.info : HM.line),
+        ),
+        child: Row(children: [
+          Icon(icon, size: 16, color: on ? Colors.black : HM.info),
+          const SizedBox(width: 6),
+          Text(label, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: on ? Colors.black : HM.text)),
+        ]),
+      ),
+    );
+  }
+}
+
+class _RoundBtn extends StatelessWidget {
+  final IconData icon;
+  final VoidCallback onTap;
+  final Color color;
+  const _RoundBtn({required this.icon, required this.onTap, this.color = HM.text});
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: HM.surface,
+      elevation: 8,
+      shadowColor: Colors.black54,
+      shape: const CircleBorder(side: BorderSide(color: HM.line)),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: SizedBox(width: 50, height: 50, child: Icon(icon, color: color)),
+      ),
+    );
+  }
+}
+
+class _Speed extends StatelessWidget {
+  final double kmh;
+  const _Speed({required this.kmh});
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 62,
+      height: 62,
+      decoration: BoxDecoration(
+        color: HM.surface,
+        shape: BoxShape.circle,
+        border: Border.all(color: HM.line, width: 1.2),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
+      ),
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        Text('${kmh.round()}', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w900, height: 1)),
+        const Text('km/h', style: TextStyle(fontSize: 10, color: HM.textDim, fontWeight: FontWeight.w700)),
+      ]),
+    );
+  }
+}
+
+class _RoutePanel extends StatelessWidget {
+  final Spot target;
+  final List<RouteOption> options;
+  final int chosen;
+  final bool loading;
+  final ValueChanged<int> onChoose;
+  final VoidCallback onRoutes;
+  final VoidCallback onStart;
+  final VoidCallback onClose;
+  final VoidCallback onSave;
+  const _RoutePanel({
+    required this.target,
+    required this.options,
+    required this.chosen,
+    required this.loading,
+    required this.onChoose,
+    required this.onRoutes,
+    required this.onStart,
+    required this.onClose,
+    required this.onSave,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bottom = MediaQuery.of(context).padding.bottom;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+      padding: EdgeInsets.fromLTRB(18, 16, 18, 16 + bottom * 0.3),
+      decoration: BoxDecoration(
+        color: HM.surface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: HM.line),
+        boxShadow: const [BoxShadow(color: Colors.black87, blurRadius: 24, offset: Offset(0, 8))],
+      ),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(target.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleLarge),
+              if (target.address.isNotEmpty)
+                Text(target.address, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
+            ]),
+          ),
+          IconButton(onPressed: onSave, icon: const Icon(Icons.bookmark_add_outlined), tooltip: 'Salvează locul'),
+          IconButton(onPressed: onClose, icon: const Icon(Icons.close_rounded)),
+        ]),
+        const SizedBox(height: 12),
+        if (loading)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 22),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (options.isEmpty)
+          FilledButton.icon(
+            onPressed: onRoutes,
+            icon: const Icon(Icons.alt_route_rounded),
+            label: const Text('Arată traseele'),
+            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+          )
+        else ...[
+          SizedBox(
+            height: 102,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: options.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              itemBuilder: (_, k) => _RouteCard(option: options[k], selected: k == chosen, onTap: () => onChoose(k)),
+            ),
+          ),
+          const SizedBox(height: 14),
+          FilledButton.icon(
+            onPressed: onStart,
+            icon: const Icon(Icons.navigation_rounded),
+            label: const Text('Pornește'),
+            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(54)),
+          ),
+        ],
+      ]),
+    );
+  }
+}
+
+class _RouteCard extends StatelessWidget {
+  final RouteOption option;
+  final bool selected;
+  final VoidCallback onTap;
+  const _RouteCard({required this.option, required this.selected, required this.onTap});
+  @override
+  Widget build(BuildContext context) {
+    final delay = option.trafficDelaySeconds;
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        width: 150,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: selected ? HM.signal.withValues(alpha: 0.13) : HM.surfaceHigh,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: selected ? HM.signal : HM.line, width: selected ? 1.6 : 1),
+        ),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(fmtDuration(option.travelSeconds),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: selected ? HM.signal : HM.text, letterSpacing: -0.4)),
+          const SizedBox(height: 2),
+          Text('${fmtDistance(option.lengthMeters)} · sosire ${fmtClock(option.arrival)}', style: Theme.of(context).textTheme.bodySmall),
+          const Spacer(),
+          if (!option.hasTraffic)
+            const Text('fără trafic live', style: TextStyle(fontSize: 11.5, color: HM.textDim))
+          else if (delay > 60)
+            Text('+${fmtDuration(delay)} din trafic', style: const TextStyle(fontSize: 11.5, color: HM.jam, fontWeight: FontWeight.w700))
+          else
+            const Text('drum liber', style: TextStyle(fontSize: 11.5, color: HM.crew, fontWeight: FontWeight.w700)),
+        ]),
+      ),
+    );
+  }
+}
+
+class _NavBanner extends StatelessWidget {
+  final TurnByTurn nav;
+  const _NavBanner({required this.nav});
+  @override
+  Widget build(BuildContext context) {
+    final m = nav.next;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: BoxDecoration(
+        color: HM.signal,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 18, offset: Offset(0, 6))],
+      ),
+      child: Row(children: [
+        Container(
+          width: 56,
+          height: 56,
+          decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(16)),
+          child: Icon(maneuverIcon(m?.kind ?? '', m?.text ?? ''), color: Colors.black, size: 34),
+        ),
+        const SizedBox(width: 14),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(nav.rerouting ? 'Recalculez…' : fmtDistance(nav.distToNext),
+                style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: Colors.black, letterSpacing: -0.6, height: 1.05)),
+            const SizedBox(height: 2),
+            Text(m?.text ?? 'Continuați pe traseu',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.black87)),
+          ]),
+        ),
+      ]),
+    );
+  }
+}
+
+class _NavFooter extends StatelessWidget {
+  final TurnByTurn nav;
+  final VoidCallback onEnd;
+  const _NavFooter({required this.nav, required this.onEnd});
+  @override
+  Widget build(BuildContext context) {
+    final bottom = MediaQuery.of(context).padding.bottom;
+    final eta = DateTime.now().add(Duration(seconds: nav.remainingSeconds));
+    return Container(
+      margin: EdgeInsets.fromLTRB(10, 0, 10, 10 + bottom * 0.3),
+      padding: const EdgeInsets.fromLTRB(20, 14, 12, 14),
+      decoration: BoxDecoration(
+        color: HM.surface,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: HM.line),
+        boxShadow: const [BoxShadow(color: Colors.black87, blurRadius: 20)],
+      ),
+      child: Row(children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(fmtClock(eta), style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: HM.crew, letterSpacing: -0.5)),
+            Text('${fmtDuration(nav.remainingSeconds)} · ${fmtDistance(nav.remaining)}',
+                style: const TextStyle(color: HM.textDim, fontWeight: FontWeight.w600)),
+          ]),
+        ),
+        IconButton(
+          onPressed: () {
+            AppConfig.voiceOn = !AppConfig.voiceOn;
+            (context as Element).markNeedsBuild();
+          },
+          icon: Icon(AppConfig.voiceOn ? Icons.volume_up_rounded : Icons.volume_off_rounded),
+        ),
+        const SizedBox(width: 4),
+        FilledButton(
+          onPressed: onEnd,
+          style: FilledButton.styleFrom(backgroundColor: HM.alert, foregroundColor: Colors.white, minimumSize: const Size(86, 50)),
+          child: const Text('Stop'),
+        ),
+      ]),
+    );
+  }
+}
+
+class _ReportSheet extends StatelessWidget {
+  final LatLng point;
+  const _ReportSheet({required this.point});
+  @override
+  Widget build(BuildContext context) {
+    Widget tile(AlertKind k) => InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => Navigator.pop(context, k),
+          child: Container(
+            decoration: BoxDecoration(
+              color: k.color.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: k.color.withValues(alpha: 0.35)),
+            ),
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(k.icon, color: k.color, size: 30),
+              const SizedBox(height: 6),
+              Text(k.label, style: const TextStyle(fontWeight: FontWeight.w700)),
+            ]),
+          ),
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('Raportează aici', style: Theme.of(context).textTheme.titleLarge),
+        const SizedBox(height: 4),
+        Text('Colegii văd alerta pe hartă.', style: Theme.of(context).textTheme.bodySmall),
+        const SizedBox(height: 14),
+        GridView.count(
+          crossAxisCount: 3,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+          childAspectRatio: 1.15,
+          children: AlertKind.values.map(tile).toList(),
+        ),
+        const SizedBox(height: 14),
+        Row(children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.pop(context, 'place'),
+              icon: const Icon(Icons.bookmark_add_rounded, color: HM.info),
+              label: const Text('Salvează loc'),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: () => Navigator.pop(context, 'go'),
+              icon: const Icon(Icons.directions_rounded, color: HM.signal),
+              label: const Text('Du-mă aici'),
+            ),
+          ),
+        ]),
+      ]),
+    );
+  }
+}

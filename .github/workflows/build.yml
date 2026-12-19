@@ -1,0 +1,55 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate platform folders
+        run: flutter create --platforms=android,ios --org com.hartamea --project-name hartamea .
+
+      - name: Stable signing key (so updates install over the old app)
+        run: mkdir -p ~/.android && cp tool/debug.keystore ~/.android/debug.keystore
+
+      - name: Dependencies
+        run: flutter pub get
+
+      - name: Build APK
+        env:
+          TOMTOM_KEY: ${{ secrets.TOMTOM_KEY }}
+        run: flutter build apk --release --dart-define=TOMTOM_KEY="$TOMTOM_KEY"
+
+      - name: Rename
+        run: cp build/app/outputs/flutter-apk/app-release.apk HartaMea.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HartaMea-apk
+          path: HartaMea.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: HartaMea ${{ github.run_number }}
+          files: HartaMea.apk
+          make_latest: true

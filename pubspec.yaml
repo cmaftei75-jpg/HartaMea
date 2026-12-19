@@ -1,0 +1,25 @@
+name: hartamea
+description: Harta comună pentru colegi - curse, navigație cu trafic, locuri și alerte.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_map: ^8.0.0
+  latlong2: ^0.9.1
+  geolocator: ">=13.0.0 <15.0.0"
+  permission_handler: ">=11.3.0 <13.0.0"
+  flutter_tts: ">=4.0.0 <5.0.0"
+  shared_preferences: ^2.3.0
+  http: ^1.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
