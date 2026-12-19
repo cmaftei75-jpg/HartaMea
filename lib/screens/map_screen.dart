@@ -46,6 +46,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   List<Incident> _incidents = [];
   List<Spot> _pois = [];
   PoiCategory? _poiCat;
+  String _poiQuery = '';
   Timer? _incTimer;
   Timer? _cameraDebounce;
 
@@ -298,6 +299,65 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     if (mounted) setState(() => _incidents = inc);
   }
 
+  Future<void> _searchAround(String q) async {
+    final center = loc.here ?? (_ready ? _map.camera.center : _fallbackCenter);
+    setState(() {
+      _poiCat = null;
+      _poiQuery = q;
+      _pois = [];
+      _target = null;
+      _options = [];
+    });
+    final res = await GeoApi.searchAround(q, center);
+    if (!mounted) return;
+    setState(() => _pois = res);
+    if (res.isEmpty) {
+      _toast('Nimic găsit pentru „$q” în jur.');
+      return;
+    }
+    _follow = false;
+    _map.fitCamera(CameraFit.bounds(
+      bounds: LatLngBounds.fromPoints([...res.take(25).map((e) => e.point), center]),
+      padding: const EdgeInsets.fromLTRB(50, 170, 50, 150),
+    ));
+  }
+
+  void _resultsList() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.75),
+          child: ListView.separated(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            itemCount: _pois.length,
+            separatorBuilder: (_, __) => const Divider(height: 1),
+            itemBuilder: (_, k) {
+              final p = _pois[k];
+              return ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: const Icon(Icons.place_rounded, color: HM.info),
+                title: Text(p.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: Text(
+                  [if (p.openNow == true) 'Deschis', if (p.openNow == false) 'Închis', p.address].where((e) => e.isNotEmpty).join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: p.distanceMeters == null ? null : Text(fmtDistance(p.distanceMeters!)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  openSpot(p);
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _showCategory(PoiCategory c) async {
     if (_poiCat == c) {
       setState(() {
@@ -306,7 +366,10 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       });
       return;
     }
-    setState(() => _poiCat = c);
+    setState(() {
+      _poiCat = c;
+      _poiQuery = '';
+    });
     List<Spot> res;
     final route = nav.active ? nav.route : (_options.isNotEmpty ? _options[_chosen] : null);
     if (route != null) {
@@ -506,7 +569,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
         height: 26,
         child: GestureDetector(
           onTap: () => openSpot(s),
-          child: RoundBadge(icon: poiIcon(_poiCat?.icon ?? ''), color: HM.info, size: 26),
+          child: RoundBadge(icon: _poiCat != null ? poiIcon(_poiCat!.icon) : Icons.place_rounded, color: HM.info, size: 26),
         ),
       ));
     }
@@ -855,7 +918,10 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
               _SearchPill(
                 onTap: () async {
                   final s = await SearchScreen.pick(context);
-                  if (s != null) {
+                  if (s == null) return;
+                  if (s.category == '__query__') {
+                    await _searchAround(s.name);
+                  } else {
                     await planTo(s);
                     await _computeRoutes();
                   }
@@ -934,6 +1000,45 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             builder: (_, __) => loc.speedKmh > 3 ? _Speed(kmh: loc.speedKmh) : const SizedBox.shrink(),
           ),
         ),
+
+        if (_pois.isNotEmpty && _target == null && !navigating)
+          Positioned(
+            left: 12,
+            right: 80,
+            bottom: 26,
+            child: Material(
+              color: HM.panel,
+              elevation: 8,
+              shadowColor: HM.panelShadow,
+              borderRadius: BorderRadius.circular(18),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(18),
+                onTap: _resultsList,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                  child: Row(children: [
+                    Icon(Icons.list_rounded, color: HM.info),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '${_pois.length} rezultate${_poiQuery.isNotEmpty ? ' · $_poiQuery' : (_poiCat != null ? ' · ${_poiCat!.label}' : '')}',
+                        style: TextStyle(fontWeight: FontWeight.w800, color: HM.panelText),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    IconButton(
+                      icon: Icon(Icons.close_rounded, color: HM.panelDim),
+                      onPressed: () => setState(() {
+                        _pois = [];
+                        _poiCat = null;
+                        _poiQuery = '';
+                      }),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          ),
 
         // Panouri de jos
         if (_target != null && !navigating)

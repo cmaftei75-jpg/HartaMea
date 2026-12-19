@@ -79,39 +79,92 @@ class GeoApi {
 
     // 3) Căutăm în paralel: TomTom + OpenStreetMap (Photon + Nominatim)
     final futures = <Future<List<Spot>>>[
+      if (AppConfig.hasTomTom) _tomtomSearch(q, near, radius: near != null ? 150000 : null),
       if (AppConfig.hasTomTom) _tomtomSearch(q, near),
       _photon(q, near: near),
       _nominatim(q, near: near),
     ];
     final all = await Future.wait(futures);
-    final out = <Spot>[];
-    for (final list in all) {
-      for (final s in list) {
-        final dup = out.any((o) =>
-            meters(o.point, s.point) < 60 ||
-            (o.name.toLowerCase() == s.name.toLowerCase() && meters(o.point, s.point) < 400));
-        if (!dup) out.add(s);
-      }
-    }
-    // Potrivirea exactă a numelui urcă prima.
-    final ql = q.toLowerCase();
-    int score(Spot s) {
-      final n = s.name.toLowerCase();
-      if (n == ql) return 0;
-      if (n.startsWith(ql)) return 1;
-      if (n.contains(ql)) return 2;
-      return 3;
-    }
-
-    final indexed = out.asMap().entries.toList()
-      ..sort((a, b) {
-        final c = score(a.value).compareTo(score(b.value));
-        return c != 0 ? c : a.key.compareTo(b.key);
-      });
-    return indexed.map((e) => e.value).take(15).toList();
+    return _rank(q, all.expand((e) => e).toList(), near).take(15).toList();
   }
 
-  static Future<List<Spot>> _tomtomSearch(String q, LatLng? near) async {
+  static String _norm(String s) {
+    const map = {'ă': 'a', 'â': 'a', 'î': 'i', 'ș': 's', 'ş': 's', 'ț': 't', 'ţ': 't', 'ä': 'a', 'ö': 'o', 'ü': 'u', 'ß': 'ss', 'é': 'e', 'è': 'e'};
+    final low = s.toLowerCase();
+    final b = StringBuffer();
+    for (final ch in low.split('')) {
+      final c = map[ch] ?? ch;
+      if (RegExp(r'[a-z0-9]').hasMatch(c)) b.write(c);
+    }
+    return b.toString();
+  }
+
+  /// Ca la Google: întâi ce se potrivește cu ce ai scris, apoi ce e mai aproape de tine.
+  static List<Spot> _rank(String q, List<Spot> items, LatLng? near) {
+    final tokens = q.split(RegExp(r'[\s,]+')).map(_norm).where((t) => t.isNotEmpty).toList();
+    final joined = _norm(q);
+    final scored = <(Spot, double, double)>[];
+    for (final s in items) {
+      final name = _norm(s.name);
+      final hay = name + _norm(s.address) + _norm(s.category);
+      var hit = 0;
+      for (final t in tokens) {
+        if (hay.contains(t)) hit++;
+      }
+      var score = tokens.isEmpty ? 0.0 : hit / tokens.length;
+      if (name == joined) score += 1;
+      if (name.contains(joined) || joined.contains(name) && name.length > 3) score += 0.5;
+      if (score < 0.5) continue;
+      final d = near == null ? 0.0 : meters(near, s.point);
+      // Departe de tot = penalizat; peste 400 km doar dacă nu e altceva.
+      if (near != null && d > 400000) score -= 0.6;
+      final dup = scored.any((x) =>
+          meters(x.$1.point, s.point) < 60 || (_norm(x.$1.name) == name && meters(x.$1.point, s.point) < 400));
+      if (!dup) scored.add((s, score, d));
+    }
+    scored.sort((a, b) {
+      final sa = (a.$2 * 2).round(), sb = (b.$2 * 2).round();
+      if (sa != sb) return sb.compareTo(sa);
+      return a.$3.compareTo(b.$3);
+    });
+    return scored
+        .map((x) => Spot(x.$1.name, x.$1.address, x.$1.point,
+            category: x.$1.category,
+            distanceMeters: near == null ? null : x.$3,
+            phone: x.$1.phone,
+            url: x.$1.url,
+            hours: x.$1.hours,
+            openNow: x.$1.openNow))
+        .toList();
+  }
+
+  /// Apeși „Caută”: toate locurile de felul ăsta din jur (ex: toate McDonald's).
+  static Future<List<Spot>> searchAround(String query, LatLng center) async {
+    final q = query.trim();
+    if (q.isEmpty) return [];
+    final res = <Spot>[];
+    if (AppConfig.hasTomTom) {
+      for (final radius in [25000, 80000]) {
+        final j = await _get(Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(q)}.json', {
+          'key': _key,
+          'lat': '${center.latitude}',
+          'lon': '${center.longitude}',
+          'radius': '$radius',
+          'limit': '60',
+          'language': 'de-DE',
+          'idxSet': 'POI,PAD,Addr,Str',
+          'openingHours': 'nextSevenDays',
+        }));
+        if (j != null) res.addAll(_tomtomResults(j));
+        if (res.length >= 5) break;
+      }
+    }
+    if (res.length < 5) res.addAll(await _photon(q, near: center));
+    final ranked = _rank(q, res, center);
+    return ranked.where((s) => (s.distanceMeters ?? 0) < 120000).take(60).toList();
+  }
+
+  static Future<List<Spot>> _tomtomSearch(String q, LatLng? near, {int? radius}) async {
     final params = {
       'key': _key,
       'limit': '10',
@@ -121,6 +174,7 @@ class GeoApi {
       'openingHours': 'nextSevenDays',
       if (near != null) 'lat': '${near.latitude}',
       if (near != null) 'lon': '${near.longitude}',
+      if (near != null && radius != null) 'radius': '$radius',
     };
     final j = await _get(Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(q)}.json', params));
     return j == null ? [] : _tomtomResults(j);
@@ -329,7 +383,9 @@ class GeoApi {
   static Future<List<Spot>> _photon(String q, {LatLng? near}) async {
     final j = await _get(Uri.https('photon.komoot.io', '/api/', {
       'q': q,
-      'limit': '10',
+      'limit': '15',
+      'location_bias_scale': '0.6',
+      'zoom': '12',
       if (near != null) 'lat': '${near.latitude}',
       if (near != null) 'lon': '${near.longitude}',
     }));

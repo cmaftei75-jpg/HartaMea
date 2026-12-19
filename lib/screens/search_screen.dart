@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'package:latlong2/latlong.dart';
+
 import '../core/models.dart';
 import '../core/store.dart';
 import '../core/theme.dart';
@@ -70,6 +72,10 @@ class _SearchScreenState extends State<SearchScreen> {
             autofocus: true,
             onChanged: _onChanged,
             textInputAction: TextInputAction.search,
+            onSubmitted: (q) {
+              if (q.trim().length < 2) return;
+              Navigator.of(context).pop(Spot(q.trim(), '', const LatLng(0, 0), category: '__query__'));
+            },
             decoration: InputDecoration(
               hintText: widget.hint,
               prefixIcon: const Icon(Icons.search_rounded, color: HM.textDim),
@@ -130,6 +136,14 @@ class _SearchScreenState extends State<SearchScreen> {
                   onTap: () => _choose(s),
                 )),
           ],
+          if (!showingDefault)
+            _Row(
+              icon: Icons.manage_search_rounded,
+              color: HM.info,
+              title: 'Caută „${_ctrl.text.trim()}” în jur',
+              subtitle: 'Toate rezultatele pe hartă',
+              onTap: () => Navigator.of(context).pop(Spot(_ctrl.text.trim(), '', const LatLng(0, 0), category: '__query__')),
+            ),
           if (!showingDefault)
             ..._results.map((s) => _Row(
                   icon: Icons.place_rounded,
