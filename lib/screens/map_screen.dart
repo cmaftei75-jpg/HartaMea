@@ -495,35 +495,69 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
 
   // ------------------------------------------------------------ UI
 
+  String _tilesKey = '';
+  List<Widget> _tilesCache = const [];
+
+  /// Straturile de hartă se creează o singură dată pe stil, ca să nu se reîncarce.
+  List<Widget> _tiles() {
+    final k = '${AppConfig.effectiveStyle}|${AppConfig.trafficOn}|${AppConfig.hasTomTom}';
+    if (k != _tilesKey) {
+      _tilesKey = k;
+      _tilesCache = _tileLayers();
+    }
+    return _tilesCache;
+  }
+
   List<Widget> _tileLayers() {
     final key = AppConfig.tomtomKey;
     final style = AppConfig.effectiveStyle;
     final layers = <Widget>[];
     if (key.isNotEmpty) {
-      final url = switch (style) {
-        'sat' => 'https://api.tomtom.com/map/1/tile/sat/main/{z}/{x}/{y}.jpg?key=$key',
-        'day' => 'https://api.tomtom.com/map/1/tile/basic/main/{z}/{x}/{y}.png?key=$key&tileSize=256',
-        _ => 'https://api.tomtom.com/map/1/tile/basic/night/{z}/{x}/{y}.png?key=$key&tileSize=256',
-      };
-      layers.add(TileLayer(
-        urlTemplate: url,
-        userAgentPackageName: 'com.hartamea.hartamea',
-        maxNativeZoom: style == 'sat' ? 19 : 22,
-        keepBuffer: 3,
-        panBuffer: 0,
-        tileDisplay: const TileDisplay.fadeIn(duration: Duration(milliseconds: 120)),
-      ));
+      // Plăci de 512 px: de două ori mai clare pe ecranele de telefon, la același număr de descărcări.
+      const hd = TileDisplay.fadeIn(duration: Duration(milliseconds: 90));
       if (style == 'sat') {
         layers.add(TileLayer(
-          urlTemplate: 'https://api.tomtom.com/map/1/tile/hybrid/main/{z}/{x}/{y}.png?key=$key&tileSize=256',
+          urlTemplate: 'https://api.tomtom.com/map/1/tile/sat/main/{z}/{x}/{y}.jpg?key=$key',
           userAgentPackageName: 'com.hartamea.hartamea',
+          maxNativeZoom: 19,
+          keepBuffer: 4,
+          panBuffer: 1,
+          tileDisplay: hd,
+        ));
+        layers.add(TileLayer(
+          urlTemplate: 'https://api.tomtom.com/map/1/tile/hybrid/main/{z}/{x}/{y}.png?key=$key&tileSize=512',
+          userAgentPackageName: 'com.hartamea.hartamea',
+          tileDimension: 512,
+          zoomOffset: -1,
+          maxNativeZoom: 21,
+          keepBuffer: 4,
+          panBuffer: 1,
+          tileDisplay: hd,
+        ));
+      } else {
+        layers.add(TileLayer(
+          urlTemplate:
+              'https://api.tomtom.com/map/1/tile/basic/${style == 'night' ? 'night' : 'main'}/{z}/{x}/{y}.png?key=$key&tileSize=512',
+          userAgentPackageName: 'com.hartamea.hartamea',
+          tileDimension: 512,
+          zoomOffset: -1,
+          maxNativeZoom: 21,
+          keepBuffer: 4,
+          panBuffer: 1,
+          tileDisplay: hd,
         ));
       }
       if (AppConfig.trafficOn) {
         layers.add(TileLayer(
           urlTemplate:
-              'https://api.tomtom.com/traffic/map/4/tile/flow/${style == 'night' ? 'relative0-dark' : 'relative0'}/{z}/{x}/{y}.png?key=$key&thickness=6',
+              'https://api.tomtom.com/traffic/map/4/tile/flow/${style == 'night' ? 'relative0-dark' : 'relative0'}/{z}/{x}/{y}.png?key=$key&thickness=8&tileSize=512',
           userAgentPackageName: 'com.hartamea.hartamea',
+          tileDimension: 512,
+          zoomOffset: -1,
+          maxNativeZoom: 21,
+          keepBuffer: 4,
+          panBuffer: 1,
+          tileDisplay: hd,
         ));
       }
     } else {
@@ -931,7 +965,12 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             initialCenter: loc.here ?? _fallbackCenter,
             initialZoom: 13,
             minZoom: 3,
-            maxZoom: 19,
+            maxZoom: 20,
+            interactionOptions: const InteractionOptions(
+              flags: InteractiveFlag.all,
+              pinchZoomThreshold: 0.2,
+              rotationThreshold: 18,
+            ),
             backgroundColor: HM.asphalt,
             onMapReady: () {
               _ready = true;
@@ -946,7 +985,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             },
           ),
           children: [
-            ..._tileLayers(),
+            ..._tiles(),
             PolylineLayer(polylines: _cachedLines),
             MarkerLayer(markers: _cachedMarkers, rotate: true),
             ListenableBuilder(

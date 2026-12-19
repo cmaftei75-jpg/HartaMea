@@ -21,6 +21,10 @@ final navKey = GlobalKey<NavigatorState>();
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Memorie mare pentru plăcile hărții: zoom și mutări fără re-descărcare.
+  PaintingBinding.instance.imageCache
+    ..maximumSize = 3000
+    ..maximumSizeBytes = 400 << 20;
   await AppConfig.init();
   await AppConfig.prefs.remove('tomtom_key');
   Store.i.load();
