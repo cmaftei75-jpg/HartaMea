@@ -23,7 +23,15 @@ class TeamScreen extends StatelessWidget {
         listenable: Listenable.merge([Cloud.i, Store.i]),
         builder: (context, _) {
           final c = Cloud.i;
-          if (!c.online) return _NotConnected();
+          if (!c.online) {
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.all(30),
+                child: Text(c.error.isEmpty ? 'Mă conectez…' : 'Nu mă pot conecta la server. Verifică internetul.',
+                    textAlign: TextAlign.center, style: const TextStyle(color: HM.textDim)),
+              ),
+            );
+          }
           final here = LocationHub.i.here;
           final list = c.members.values.toList()
             ..sort((a, b) {
@@ -58,7 +66,7 @@ class TeamScreen extends StatelessWidget {
               const Padding(
                 padding: EdgeInsets.all(20),
                 child: Text(
-                  'Încă nu e nimeni. Dă-le colegilor aplicația și același cod de echipă.',
+                  'Încă nu e nimeni. Trimite-le colegilor aplicația: după ce o instalează apar aici.',
                   style: TextStyle(color: HM.textDim),
                 ),
               ),
@@ -109,10 +117,10 @@ class _GroupTile extends StatelessWidget {
           decoration: BoxDecoration(color: HM.signal, borderRadius: BorderRadius.circular(14)),
           child: const Icon(Icons.forum_rounded, color: Colors.black),
         ),
-        title: Text('Chat echipa ${AppConfig.teamCode}', style: const TextStyle(fontWeight: FontWeight.w800)),
+        title: Text('Chat comun', style: const TextStyle(fontWeight: FontWeight.w800)),
         subtitle: const Text('Toți colegii', style: TextStyle(color: HM.textDim)),
         trailing: unread > 0 ? _Badge(unread) : const Icon(Icons.chevron_right_rounded),
-        onTap: () => ChatScreen.open(context, chat: 'group', title: 'Echipa ${AppConfig.teamCode}'),
+        onTap: () => ChatScreen.open(context, chat: 'group', title: 'Chat comun'),
       ),
     );
   }
@@ -205,50 +213,3 @@ class _MemberTile extends StatelessWidget {
   }
 }
 
-class _NotConnected extends StatefulWidget {
-  @override
-  State<_NotConnected> createState() => _NotConnectedState();
-}
-
-class _NotConnectedState extends State<_NotConnected> {
-  final _code = TextEditingController(text: AppConfig.teamCode);
-
-  @override
-  Widget build(BuildContext context) {
-    final err = Cloud.i.error;
-    return ListView(padding: const EdgeInsets.all(28), children: [
-      const Icon(Icons.groups_rounded, size: 60, color: HM.crew),
-      const SizedBox(height: 16),
-      const Text('Intră în echipă', textAlign: TextAlign.center, style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
-      const SizedBox(height: 8),
-      const Text(
-        'Alege un cod și dă-l colegilor. Toți cei cu același cod se văd pe hartă, își scriu și se pot striga.',
-        textAlign: TextAlign.center,
-        style: TextStyle(color: HM.textDim),
-      ),
-      const SizedBox(height: 20),
-      TextField(
-        controller: _code,
-        textCapitalization: TextCapitalization.characters,
-        decoration: const InputDecoration(labelText: 'Cod echipă', hintText: 'ex: SOFERI-RA', prefixIcon: Icon(Icons.key_rounded)),
-      ),
-      const SizedBox(height: 14),
-      FilledButton(
-        onPressed: () async {
-          if (_code.text.trim().length < 4) {
-            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Codul trebuie să aibă minim 4 caractere.')));
-            return;
-          }
-          AppConfig.teamCode = _code.text;
-          if (!Cloud.i.ready) await Cloud.i.init();
-          Cloud.i.connect();
-        },
-        child: const Text('Intră'),
-      ),
-      if (err.isNotEmpty) ...[
-        const SizedBox(height: 16),
-        Text('Eroare: ${err.length > 200 ? err.substring(0, 200) : err}', style: const TextStyle(color: HM.alert, fontSize: 12)),
-      ],
-    ]);
-  }
-}

@@ -29,7 +29,7 @@ Future<void> main() async {
   Notify.onTap = (payload) {
     if (!payload.startsWith('chat:')) return;
     final chat = payload.substring(5);
-    String title = 'Echipa ${AppConfig.teamCode}';
+    String title = 'Chat comun';
     String? other;
     if (chat != 'group') {
       other = chat.split('_').firstWhere((u) => u != Cloud.i.uid, orElse: () => '');

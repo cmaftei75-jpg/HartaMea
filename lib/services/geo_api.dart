@@ -79,8 +79,8 @@ class GeoApi {
 
     // 3) Căutăm în paralel: TomTom + OpenStreetMap (Photon + Nominatim)
     final futures = <Future<List<Spot>>>[
-      if (AppConfig.hasTomTom) _tomtomSearch(q, near, radius: near != null ? 150000 : null),
-      if (AppConfig.hasTomTom) _tomtomSearch(q, near),
+      if (AppConfig.hasTomTom) _tomtomSearch(q, near, radius: near != null ? 200000 : null),
+      if (AppConfig.hasTomTom && near != null) _tomtomSearch(q, near, europe: true),
       _photon(q, near: near),
       _nominatim(q, near: near),
     ];
@@ -122,9 +122,14 @@ class GeoApi {
           meters(x.$1.point, s.point) < 60 || (_norm(x.$1.name) == name && meters(x.$1.point, s.point) < 400));
       if (!dup) scored.add((s, score, d));
     }
+    // Ca la Google Maps: dacă există ceva în apropiere, ce e la sute de km dispare.
+    if (near != null && scored.any((x) => x.$3 < 300000)) {
+      scored.removeWhere((x) => x.$3 >= 300000);
+    }
     scored.sort((a, b) {
-      final sa = (a.$2 * 2).round(), sb = (b.$2 * 2).round();
-      if (sa != sb) return sb.compareTo(sa);
+      // Potrivire foarte slabă merge la coadă; altfel decide distanța.
+      final wa = a.$2 >= 0.99 ? 0 : 1, wb = b.$2 >= 0.99 ? 0 : 1;
+      if (wa != wb) return wa.compareTo(wb);
       return a.$3.compareTo(b.$3);
     });
     return scored
@@ -164,7 +169,7 @@ class GeoApi {
     return ranked.where((s) => (s.distanceMeters ?? 0) < 120000).take(60).toList();
   }
 
-  static Future<List<Spot>> _tomtomSearch(String q, LatLng? near, {int? radius}) async {
+  static Future<List<Spot>> _tomtomSearch(String q, LatLng? near, {int? radius, bool europe = false}) async {
     final params = {
       'key': _key,
       'limit': '10',
@@ -175,6 +180,7 @@ class GeoApi {
       if (near != null) 'lat': '${near.latitude}',
       if (near != null) 'lon': '${near.longitude}',
       if (near != null && radius != null) 'radius': '$radius',
+      if (europe) 'countrySet': 'DE,RO,AT,CH,FR,IT,NL,BE,LU,PL,CZ,HU,DK,ES,SK,SI,HR,MD,BG',
     };
     final j = await _get(Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(q)}.json', params));
     return j == null ? [] : _tomtomResults(j);

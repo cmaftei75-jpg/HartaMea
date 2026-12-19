@@ -14,6 +14,7 @@ import '../services/geo_api.dart';
 import '../services/location.dart';
 import '../services/navigator.dart';
 import '../services/cloud.dart';
+import '../services/compass.dart';
 import '../services/road_warner.dart';
 import '../widgets/map_pins.dart';
 import '../widgets/spot_sheet.dart';
@@ -62,6 +63,8 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     nav.addListener(_onNav);
     Store.i.addListener(_rebuild);
     Cloud.i.addListener(_rebuild);
+    CompassHub.i.retain();
+    CompassHub.i.addListener(_onCompass);
     _incTimer = Timer.periodic(const Duration(minutes: 3), (_) => _loadIncidents());
   }
 
@@ -71,6 +74,8 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     nav.removeListener(_onNav);
     Store.i.removeListener(_rebuild);
     Cloud.i.removeListener(_rebuild);
+    CompassHub.i.removeListener(_onCompass);
+    CompassHub.i.release();
     _incTimer?.cancel();
     _cameraDebounce?.cancel();
     _camAnim?.dispose();
@@ -118,6 +123,66 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   }
 
   AnimationController? _camAnim;
+  bool _compassMode = false;
+
+  /// Modul busolă: harta se rotește după direcția telefonului.
+  void _onCompass() {
+    if (!_compassMode || nav.active || !_ready) return;
+    _map.rotate(-CompassHub.i.heading);
+  }
+
+  void _openCompass() {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              ListenableBuilder(
+                listenable: CompassHub.i,
+                builder: (_, __) {
+                  final h = CompassHub.i.heading;
+                  return Column(children: [
+                    Text('${h.round()}° ${CompassHub.cardinal(h)}',
+                        style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900, letterSpacing: -1)),
+                    const SizedBox(height: 12),
+                    CompassDial(heading: h, size: 230),
+                  ]);
+                },
+              ),
+              if (!CompassHub.i.available)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text('Telefonul nu are senzor de busolă.', style: TextStyle(color: HM.alert)),
+                ),
+              const SizedBox(height: 14),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Harta se rotește după telefon', style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('Vezi încotro ești întors, ca pe o busolă'),
+                value: _compassMode,
+                onChanged: (v) {
+                  set(() => _compassMode = v);
+                  if (!v && _ready) _map.rotate(0);
+                },
+              ),
+              OutlinedButton.icon(
+                onPressed: () {
+                  set(() => _compassMode = false);
+                  if (_ready) _map.rotate(0);
+                  Navigator.pop(ctx);
+                },
+                icon: const Icon(Icons.north_rounded),
+                label: const Text('Nordul sus'),
+                style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
 
   /// Mișcare lină a camerei, în loc de salturi.
   void _animateCamera(LatLng to, double zoom, double rotation, {int ms = 950}) {
@@ -496,25 +561,24 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
           borderColor: HM.asphalt,
         ));
       }
-      if (_options.isNotEmpty) {
-        out.add(Polyline(
-          points: _options[_chosen].points,
-          strokeWidth: 7,
-          color: HM.signal,
-          borderStrokeWidth: 2.5,
-          borderColor: HM.signalDeep,
-        ));
-      }
+      if (_options.isNotEmpty) out.add(_routeLine(_options[_chosen].points, _mode, 7));
     } else if (nav.route != null) {
-      out.add(Polyline(
-        points: nav.route!.points,
-        strokeWidth: 9,
-        color: HM.signal,
-        borderStrokeWidth: 3,
-        borderColor: HM.signalDeep,
-      ));
+      out.add(_routeLine(nav.route!.points, nav.mode, 9));
     }
     return out;
+  }
+
+  /// Pe jos: buline albastre ca în Google Maps. Cu mașina: linie plină.
+  Polyline _routeLine(List<LatLng> pts, String mode, double w) {
+    if (mode == 'pedestrian') {
+      return Polyline(
+        points: pts,
+        strokeWidth: w,
+        color: HM.info,
+        pattern: StrokePattern.dotted(spacingFactor: 1.6),
+      );
+    }
+    return Polyline(points: pts, strokeWidth: w, color: HM.signal, borderStrokeWidth: w / 3, borderColor: HM.signalDeep);
   }
 
   List<Marker> _markers() {
@@ -886,7 +950,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             PolylineLayer(polylines: _cachedLines),
             MarkerLayer(markers: _cachedMarkers, rotate: true),
             ListenableBuilder(
-              listenable: loc,
+              listenable: Listenable.merge([loc, CompassHub.i]),
               builder: (_, __) => loc.here == null
                   ? const SizedBox.shrink()
                   : MarkerLayer(markers: [
@@ -894,7 +958,11 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
                         point: loc.here!,
                         width: 64,
                         height: 64,
-                        child: MePuck(heading: loc.heading, navigating: nav.active, style: AppConfig.vehicle),
+                        child: MePuck(
+                          heading: (loc.speedKmh > 6 && loc.heading >= 0) ? loc.heading : CompassHub.i.heading,
+                          navigating: nav.active,
+                          style: AppConfig.vehicle,
+                        ),
                       ),
                     ]),
             ),
@@ -972,6 +1040,27 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
           right: 14,
           bottom: (_target != null && !navigating) ? 352 : (navigating ? 140 : 28),
           child: Column(children: [
+            Material(
+              color: HM.panel,
+              elevation: 8,
+              shadowColor: HM.panelShadow,
+              shape: CircleBorder(side: BorderSide(color: HM.panelLine)),
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: _openCompass,
+                child: SizedBox(
+                  width: 50,
+                  height: 50,
+                  child: Center(
+                    child: StreamBuilder<MapEvent>(
+                      stream: _map.mapEventStream,
+                      builder: (_, __) => CompassNeedle(mapRotation: _ready ? _map.camera.rotation : 0),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
             _RoundBtn(icon: Icons.layers_rounded, onTap: _openLayers),
             const SizedBox(height: 10),
             _RoundBtn(

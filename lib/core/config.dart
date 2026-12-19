@@ -68,7 +68,7 @@ class AppConfig {
   static set teamCode(String v) => prefs.setString('team_code', v.trim().toUpperCase());
 
   /// Cum apar eu și colegii pe hartă: 'dot', 'car', 'van', 'truck', 'carrier'.
-  static String get vehicle => prefs.getString('vehicle') ?? 'car';
+  static String get vehicle => 'dot';
   static set vehicle(String v) => prefs.setString('vehicle', v);
 
   static String get voiceName => prefs.getString('voice_name') ?? '';

@@ -390,3 +390,106 @@ class MemberPin extends StatelessWidget {
     ]);
   }
 }
+
+
+/// Cadranul busolei, desenat de mână: gradații, N/E/S/V și acul.
+class CompassDial extends StatelessWidget {
+  final double heading;
+  final double size;
+  const CompassDial({super.key, required this.heading, this.size = 240});
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: size,
+        height: size,
+        child: CustomPaint(painter: _DialPainter(heading)),
+      );
+}
+
+class _DialPainter extends CustomPainter {
+  final double heading;
+  _DialPainter(this.heading);
+
+  @override
+  void paint(Canvas c, Size s) {
+    final r = s.width / 2;
+    final ctr = Offset(r, r);
+    c.drawCircle(ctr, r, Paint()..color = HM.surfaceHigh);
+    c.drawCircle(ctr, r - 1, Paint()
+      ..color = HM.line
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2);
+    c.save();
+    c.translate(r, r);
+    c.rotate(-heading * math.pi / 180);
+    for (var d = 0; d < 360; d += 5) {
+      final major = d % 30 == 0;
+      final len = major ? 14.0 : 7.0;
+      final a = d * math.pi / 180;
+      final o = Offset(math.sin(a), -math.cos(a));
+      c.drawLine(o * (r - 6), o * (r - 6 - len), Paint()
+        ..color = d == 0 ? HM.alert : (major ? HM.text : HM.textDim)
+        ..strokeWidth = major ? 2.2 : 1.2);
+    }
+    const labels = {0: 'N', 90: 'E', 180: 'S', 270: 'V'};
+    labels.forEach((deg, txt) {
+      final a = deg * math.pi / 180;
+      final o = Offset(math.sin(a), -math.cos(a)) * (r - 40);
+      final tp = TextPainter(
+        text: TextSpan(
+            text: txt,
+            style: TextStyle(color: deg == 0 ? HM.alert : HM.text, fontSize: r * 0.16, fontWeight: FontWeight.w900)),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      c.save();
+      c.translate(o.dx, o.dy);
+      c.rotate(heading * math.pi / 180);
+      tp.paint(c, Offset(-tp.width / 2, -tp.height / 2));
+      c.restore();
+    });
+    c.restore();
+    // Acul fix (direcția telefonului), sus
+    final needle = Path()
+      ..moveTo(r, 10)
+      ..lineTo(r - 9, 30)
+      ..lineTo(r + 9, 30)
+      ..close();
+    c.drawPath(needle, Paint()..color = HM.signal);
+    c.drawCircle(ctr, 5, Paint()..color = HM.signal);
+  }
+
+  @override
+  bool shouldRepaint(covariant _DialPainter old) => old.heading != heading;
+}
+
+/// Butonul mic de busolă de pe hartă: acul roșu arată nordul.
+class CompassNeedle extends StatelessWidget {
+  final double mapRotation;
+  const CompassNeedle({super.key, required this.mapRotation});
+  @override
+  Widget build(BuildContext context) => Transform.rotate(
+        angle: mapRotation * math.pi / 180,
+        child: CustomPaint(size: const Size(26, 26), painter: _NeedlePainter()),
+      );
+}
+
+class _NeedlePainter extends CustomPainter {
+  @override
+  void paint(Canvas c, Size s) {
+    final w = s.width, h = s.height;
+    final north = Path()
+      ..moveTo(w / 2, 0)
+      ..lineTo(w / 2 + 5, h / 2)
+      ..lineTo(w / 2 - 5, h / 2)
+      ..close();
+    final south = Path()
+      ..moveTo(w / 2, h)
+      ..lineTo(w / 2 + 5, h / 2)
+      ..lineTo(w / 2 - 5, h / 2)
+      ..close();
+    c.drawPath(north, Paint()..color = HM.alert);
+    c.drawPath(south, Paint()..color = HM.panelDim);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter old) => false;
+}

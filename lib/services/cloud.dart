@@ -39,7 +39,8 @@ class Cloud extends ChangeNotifier {
   LatLng? _lastSent;
   DateTime _lastSentAt = DateTime.fromMillisecondsSinceEpoch(0);
 
-  String get team => AppConfig.teamCode;
+  /// O singură echipă pentru toți cei care instalează aplicația.
+  String get team => 'HARTAMEA';
   bool get online => ready && team.isNotEmpty;
 
   FirebaseFirestore get _db => FirebaseFirestore.instance;
@@ -48,10 +49,19 @@ class Cloud extends ChangeNotifier {
   Future<void> init() async {
     try {
       if (Firebase.apps.isEmpty) await Firebase.initializeApp(options: _options);
-      final auth = FirebaseAuth.instance;
-      final user = auth.currentUser ?? (await auth.signInAnonymously()).user;
-      uid = user?.uid ?? '';
-      ready = uid.isNotEmpty;
+      try {
+        final auth = FirebaseAuth.instance;
+        final user = auth.currentUser ?? (await auth.signInAnonymously()).user;
+        uid = user?.uid ?? '';
+      } catch (e) {
+        debugPrint('auth: $e');
+      }
+      // Fără autentificare: un id fix al telefonului.
+      if (uid.isEmpty) {
+        uid = AppConfig.prefs.getString('device_id') ?? newId();
+        AppConfig.prefs.setString('device_id', uid);
+      }
+      ready = true;
       error = '';
     } catch (e) {
       error = '$e';
