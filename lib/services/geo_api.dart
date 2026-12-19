@@ -444,8 +444,7 @@ class GeoApi {
   static Future<List<RouteOption>> routes(LatLng from, LatLng to,
       {double? heading, List<LatLng> via = const [], String mode = 'car'}) async {
     if (AppConfig.hasTomTom) {
-      final r = await _tomtomRoutes(from, to, 'ro-RO', heading, via, mode) ??
-          await _tomtomRoutes(from, to, 'en-GB', heading, via, mode);
+      final r = await _tomtomRoutes(from, to, 'en-GB', heading, via, mode);
       if (r != null && r.isNotEmpty) return r;
     }
     return _osrmRoutes(from, to, via, mode);
@@ -466,7 +465,7 @@ class GeoApi {
       'traffic=$car',
       'travelMode=$mode',
       'maxAlternatives=${via.isEmpty ? 2 : 0}',
-      'instructionsType=text',
+      'instructionsType=coded',
       'language=$lang',
       'routeRepresentation=polyline',
       'computeTravelTimeFor=all',
@@ -492,7 +491,7 @@ class GeoApi {
         final m = e as Map;
         final pt = m['point'] as Map;
         return Maneuver(
-          (m['message'] ?? '').toString(),
+          _roInstruction(m),
           LatLng((pt['latitude'] as num).toDouble(), (pt['longitude'] as num).toDouble()),
           ((m['routeOffsetInMeters'] ?? 0) as num).toDouble(),
           kind: (m['maneuver'] ?? '').toString(),
@@ -511,6 +510,59 @@ class GeoApi {
       ));
     }
     return out;
+  }
+
+  /// Instrucțiunile de ghidaj, compuse în română din codurile TomTom.
+  static String _roInstruction(Map m) {
+    final code = (m['maneuver'] ?? '').toString();
+    final street = (m['street'] ?? '').toString();
+    final numbers = ((m['roadNumbers'] as List?) ?? const []).map((e) => '$e').where((e) => e.isNotEmpty).toList();
+    final sign = (m['signpostText'] ?? '').toString();
+    final exitNo = (m['exitNumber'] ?? '').toString();
+    final rExit = (m['roundaboutExitNumber'] as num?)?.toInt();
+    final road = [if (numbers.isNotEmpty) numbers.join('/'), if (street.isNotEmpty) street].join(' ');
+    final pe = road.isEmpty ? '' : ' pe $road';
+    final spre = sign.isEmpty ? '' : ' spre $sign';
+    String nth(int n) => switch (n) {
+          1 => 'prima',
+          2 => 'a doua',
+          3 => 'a treia',
+          4 => 'a patra',
+          5 => 'a cincea',
+          _ => 'a $n-a',
+        };
+    final iesire = rExit != null && rExit > 0 ? ', ${nth(rExit)} ieșire' : '';
+    return switch (code) {
+      'DEPART' => 'Porniți$pe',
+      'ARRIVE' => 'Ați ajuns la destinație',
+      'ARRIVE_LEFT' => 'Destinația este pe stânga',
+      'ARRIVE_RIGHT' => 'Destinația este pe dreapta',
+      'WAYPOINT_REACHED' => 'Ați ajuns la oprire',
+      'WAYPOINT_LEFT' => 'Oprirea este pe stânga',
+      'WAYPOINT_RIGHT' => 'Oprirea este pe dreapta',
+      'STRAIGHT' || 'FOLLOW' => 'Mergeți înainte$pe',
+      'KEEP_RIGHT' => 'Țineți dreapta$pe$spre',
+      'KEEP_LEFT' => 'Țineți stânga$pe$spre',
+      'BEAR_RIGHT' => 'Virați ușor la dreapta$pe',
+      'BEAR_LEFT' => 'Virați ușor la stânga$pe',
+      'TURN_RIGHT' => 'Virați la dreapta$pe',
+      'TURN_LEFT' => 'Virați la stânga$pe',
+      'SHARP_RIGHT' => 'Virați strâns la dreapta$pe',
+      'SHARP_LEFT' => 'Virați strâns la stânga$pe',
+      'MAKE_UTURN' || 'TRY_MAKE_UTURN' => 'Întoarceți$pe',
+      'ENTER_MOTORWAY' || 'ENTER_FREEWAY' || 'ENTER_HIGHWAY' || 'ENTRANCE_RAMP' => 'Intrați pe autostradă$pe$spre',
+      'TAKE_EXIT' => 'Luați ieșirea${exitNo.isEmpty ? '' : ' $exitNo'}$spre',
+      'MOTORWAY_EXIT_RIGHT' => 'Ieșiți pe dreapta${exitNo.isEmpty ? '' : ', ieșirea $exitNo'}$spre',
+      'MOTORWAY_EXIT_LEFT' => 'Ieșiți pe stânga${exitNo.isEmpty ? '' : ', ieșirea $exitNo'}$spre',
+      'ROUNDABOUT_CROSS' => 'În sensul giratoriu, mergeți înainte$iesire$pe',
+      'ROUNDABOUT_RIGHT' => 'În sensul giratoriu, ieșiți la dreapta$iesire$pe',
+      'ROUNDABOUT_LEFT' => 'În sensul giratoriu, ieșiți la stânga$iesire$pe',
+      'ROUNDABOUT_BACK' => 'În sensul giratoriu, întoarceți$iesire',
+      'TAKE_FERRY' => 'Urcați pe feribot',
+      'SWITCH_PARALLEL_ROAD' => 'Treceți pe drumul paralel$pe',
+      'SWITCH_MAIN_ROAD' => 'Treceți pe drumul principal$pe',
+      _ => road.isEmpty ? 'Continuați' : 'Continuați$pe',
+    };
   }
 
   static Future<List<RouteOption>> _osrmRoutes(LatLng a, LatLng b, List<LatLng> via, String mode) async {

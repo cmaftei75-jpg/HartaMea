@@ -240,6 +240,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       _options = [];
       _chosen = 0;
       _stops.clear();
+      _mode = 'car';
     });
     focus(s.point);
   }
