@@ -13,9 +13,11 @@ import '../core/theme.dart';
 import '../services/geo_api.dart';
 import '../services/location.dart';
 import '../services/navigator.dart';
+import '../services/cloud.dart';
 import '../services/road_warner.dart';
 import '../widgets/map_pins.dart';
 import '../widgets/spot_sheet.dart';
+import 'chat_screen.dart';
 import 'place_editor.dart';
 import 'search_screen.dart';
 
@@ -56,26 +58,49 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     loc.addListener(_onLocation);
-    nav.addListener(_rebuild);
-    RoadWarner.i.addListener(_rebuild);
+    nav.addListener(_onNav);
     Store.i.addListener(_rebuild);
+    Cloud.i.addListener(_rebuild);
     _incTimer = Timer.periodic(const Duration(minutes: 3), (_) => _loadIncidents());
   }
 
   @override
   void dispose() {
     loc.removeListener(_onLocation);
-    nav.removeListener(_rebuild);
-    RoadWarner.i.removeListener(_rebuild);
+    nav.removeListener(_onNav);
     Store.i.removeListener(_rebuild);
+    Cloud.i.removeListener(_rebuild);
     _incTimer?.cancel();
     _cameraDebounce?.cancel();
     _camAnim?.dispose();
     super.dispose();
   }
 
+  /// Straturile hărții se recalculează doar când se schimbă datele, nu la fiecare secundă de GPS.
+  bool _dirty = true;
+  List<Polyline> _cachedLines = const [];
+  List<Marker> _cachedMarkers = const [];
+  Object? _lastRoute;
+  bool _lastActive = false;
+
   void _rebuild() {
+    _dirty = true;
     if (mounted) setState(() {});
+  }
+
+  @override
+  void setState(VoidCallback fn) {
+    _dirty = true;
+    super.setState(fn);
+  }
+
+  void _onNav() {
+    if (!mounted) return;
+    if (!identical(nav.route, _lastRoute) || nav.active != _lastActive) {
+      _lastRoute = nav.route;
+      _lastActive = nav.active;
+      _rebuild();
+    }
   }
 
   void _onLocation() {
@@ -89,7 +114,6 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
         _animateCamera(here, z, _map.camera.rotation);
       }
     }
-    setState(() {});
   }
 
   AnimationController? _camAnim;
@@ -357,8 +381,8 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
         urlTemplate: url,
         userAgentPackageName: 'com.hartamea.hartamea',
         maxNativeZoom: style == 'sat' ? 19 : 22,
-        keepBuffer: 4,
-        panBuffer: 1,
+        keepBuffer: 3,
+        panBuffer: 0,
         tileDisplay: const TileDisplay.fadeIn(duration: Duration(milliseconds: 120)),
       ));
       if (style == 'sat') {
@@ -486,6 +510,16 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
         ),
       ));
     }
+    for (final mem in Cloud.i.members.values) {
+      if (mem.point == null || mem.age > const Duration(hours: 12)) continue;
+      m.add(Marker(
+        point: mem.point!,
+        width: 120,
+        height: 72,
+        alignment: Alignment.center,
+        child: GestureDetector(onTap: () => _openMember(mem), child: MemberPin(m: mem, style: AppConfig.vehicle)),
+      ));
+    }
     final stops = nav.active ? nav.stops : _stops;
     for (var k = 0; k < stops.length; k++) {
       m.add(Marker(
@@ -511,17 +545,71 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     if (nav.active && nav.destination != null) {
       m.add(Marker(point: nav.destination!.point, width: 44, height: 52, alignment: Alignment.topCenter, child: const DestinationPin()));
     }
-    final here = loc.here;
-    if (here != null) {
-      m.add(Marker(
-        point: here,
-        width: 64,
-        height: 64,
-        rotate: false,
-        child: MePuck(heading: loc.heading, navigating: nav.active),
-      ));
-    }
     return m;
+  }
+
+  void _openMember(Member mem) {
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Initials(name: mem.name, color: mem.live ? HM.crew : HM.textDim, size: 48),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(mem.name, style: Theme.of(ctx).textTheme.headlineSmall),
+                  Text(
+                    [
+                      mem.live ? (mem.speedKmh > 8 ? 'în mers, ${mem.speedKmh.round()} km/h' : 'oprit') : 'văzut acum ${mem.age.inMinutes < 60 ? '${mem.age.inMinutes} min' : '${mem.age.inHours} h'}',
+                      if (loc.here != null) '${fmtDistance(meters(loc.here!, mem.point!))} de tine',
+                    ].join(' · '),
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ]),
+              ),
+            ]),
+            const SizedBox(height: 18),
+            Row(children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () async {
+                    Navigator.pop(ctx);
+                    await Cloud.i.ring(mem.uid);
+                    _toast('L-ai strigat pe ${mem.name}.');
+                  },
+                  icon: const Icon(Icons.notifications_active_rounded, color: HM.jam),
+                  label: const Text('Clopoțel'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    ChatScreen.open(context, chat: Cloud.i.chatWith(mem.uid), title: mem.name, otherUid: mem.uid);
+                  },
+                  icon: const Icon(Icons.chat_bubble_rounded, color: HM.signal),
+                  label: const Text('Mesaj'),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              onPressed: () {
+                Navigator.pop(ctx);
+                planTo(Spot(mem.name, 'Coleg', mem.point!)).then((_) => _computeRoutes());
+              },
+              icon: const Icon(Icons.navigation_rounded),
+              label: const Text('Du-mă la el'),
+              style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+            ),
+          ]),
+        ),
+      ),
+    );
   }
 
   /// Cel mult 40 de incidente, cele mai apropiate de centru sau de traseu.
@@ -703,6 +791,11 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     final top = MediaQuery.of(context).padding.top;
     final navigating = nav.active;
     HM.lightMap = AppConfig.effectiveStyle != 'night';
+    if (_dirty) {
+      _cachedLines = _lines();
+      _cachedMarkers = _markers();
+      _dirty = false;
+    }
     return Scaffold(
       body: Stack(children: [
         FlutterMap(
@@ -727,8 +820,21 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
           ),
           children: [
             ..._tileLayers(),
-            PolylineLayer(polylines: _lines()),
-            MarkerLayer(markers: _markers(), rotate: true),
+            PolylineLayer(polylines: _cachedLines),
+            MarkerLayer(markers: _cachedMarkers, rotate: true),
+            ListenableBuilder(
+              listenable: loc,
+              builder: (_, __) => loc.here == null
+                  ? const SizedBox.shrink()
+                  : MarkerLayer(markers: [
+                      Marker(
+                        point: loc.here!,
+                        width: 64,
+                        height: 64,
+                        child: MePuck(heading: loc.heading, navigating: nav.active, style: AppConfig.vehicle),
+                      ),
+                    ]),
+            ),
             RichAttributionWidget(
               alignment: AttributionAlignment.bottomLeft,
               showFlutterMapAttribution: false,
@@ -772,17 +878,28 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             ]),
           ),
 
-        if (navigating) Positioned(left: 12, right: 12, top: top + 8, child: _NavBanner(nav: nav)),
-
-        if (RoadWarner.i.current != null)
+        if (navigating)
           Positioned(
             left: 12,
             right: 12,
-            top: top + (navigating ? 112 : 122),
-            child: _HazardCard(h: RoadWarner.i.current!, onClose: RoadWarner.i.dismiss),
+            top: top + 8,
+            child: ListenableBuilder(listenable: nav, builder: (_, __) => _NavBanner(nav: nav)),
           ),
-        if (RoadWarner.i.askAbout != null)
-          Positioned(left: 12, right: 12, top: top + (navigating ? 112 : 122), child: _AskCard(h: RoadWarner.i.askAbout!)),
+
+        Positioned(
+          left: 12,
+          right: 12,
+          top: top + (navigating ? 112 : 122),
+          child: ListenableBuilder(
+            listenable: RoadWarner.i,
+            builder: (_, __) {
+              final w = RoadWarner.i;
+              if (w.askAbout != null) return _AskCard(h: w.askAbout!);
+              if (w.current != null) return _HazardCard(h: w.current!, onClose: w.dismiss);
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
 
         // Butoane dreapta
         Positioned(
@@ -809,8 +926,14 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
           ]),
         ),
 
-        if (loc.speedKmh > 3)
-          Positioned(left: 14, bottom: navigating ? 140 : 28, child: _Speed(kmh: loc.speedKmh)),
+        Positioned(
+          left: 14,
+          bottom: navigating ? 140 : 28,
+          child: ListenableBuilder(
+            listenable: loc,
+            builder: (_, __) => loc.speedKmh > 3 ? _Speed(kmh: loc.speedKmh) : const SizedBox.shrink(),
+          ),
+        ),
 
         // Panouri de jos
         if (_target != null && !navigating)
@@ -837,7 +960,11 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
             ),
           ),
 
-        if (navigating) Align(alignment: Alignment.bottomCenter, child: _NavFooter(nav: nav, onEnd: _endNav)),
+        if (navigating)
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: ListenableBuilder(listenable: nav, builder: (_, __) => _NavFooter(nav: nav, onEnd: _endNav)),
+          ),
       ]),
     );
   }

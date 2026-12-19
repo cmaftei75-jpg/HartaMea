@@ -135,19 +135,27 @@ class PlacePin extends StatelessWidget {
   }
 }
 
-/// Eu pe hartă: săgeată cu halou, orientată după direcția de mers.
+/// Eu pe hartă: punct cu săgeată sau o mașinuță văzută de sus, după preferință.
 class MePuck extends StatelessWidget {
   final double heading;
   final bool navigating;
-  const MePuck({super.key, required this.heading, required this.navigating});
+  final String style;
+  final Color color;
+  const MePuck({super.key, required this.heading, required this.navigating, this.style = 'dot', this.color = HM.signal});
   @override
   Widget build(BuildContext context) {
     final hasHeading = heading >= 0;
+    if (style != 'dot') {
+      return Transform.rotate(
+        angle: (hasHeading ? heading : 0) * math.pi / 180,
+        child: CustomPaint(size: const Size(64, 64), painter: VehiclePainter(style, color)),
+      );
+    }
     return Stack(alignment: Alignment.center, children: [
       Container(
         width: 64,
         height: 64,
-        decoration: BoxDecoration(shape: BoxShape.circle, color: HM.signal.withValues(alpha: 0.13)),
+        decoration: BoxDecoration(shape: BoxShape.circle, color: color.withValues(alpha: 0.13)),
       ),
       Container(
         width: 30,
@@ -161,18 +169,80 @@ class MePuck extends StatelessWidget {
         child: hasHeading
             ? Transform.rotate(
                 angle: heading * math.pi / 180,
-                child: const Icon(Icons.navigation_rounded, size: 20, color: HM.signal),
+                child: Icon(Icons.navigation_rounded, size: 20, color: color),
               )
             : Center(
                 child: Container(
                   width: 14,
                   height: 14,
-                  decoration: const BoxDecoration(shape: BoxShape.circle, color: HM.signal),
+                  decoration: BoxDecoration(shape: BoxShape.circle, color: color),
                 ),
               ),
       ),
     ]);
   }
+}
+
+/// Vehicule mici, văzute de sus: mașină, dubă, camion, transportor auto.
+class VehiclePainter extends CustomPainter {
+  final String style;
+  final Color color;
+  VehiclePainter(this.style, this.color);
+
+  @override
+  void paint(Canvas c, Size s) {
+    final cx = s.width / 2, cy = s.height / 2;
+    final body = Paint()..color = color;
+    final dark = Paint()..color = const Color(0xFF1B2430);
+    final glass = Paint()..color = const Color(0xFF9FC6E8);
+    final edge = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6;
+    final shadow = Paint()
+      ..color = Colors.black.withValues(alpha: 0.35)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3);
+
+    RRect rr(double w, double h, double y, double r) =>
+        RRect.fromRectAndRadius(Rect.fromCenter(center: Offset(cx, cy + y), width: w, height: h), Radius.circular(r));
+
+    switch (style) {
+      case 'truck':
+        // remorcă
+        c.drawRRect(rr(18, 34, 7, 2).shift(const Offset(1, 2)), shadow);
+        c.drawRRect(rr(17, 30, 8, 2), Paint()..color = const Color(0xFFE9EDF2));
+        c.drawRRect(rr(17, 30, 8, 2), edge..color = const Color(0xFF8D97A5));
+        // cabină
+        c.drawRRect(rr(16, 11, -14, 3), body);
+        c.drawRRect(rr(12, 4, -17, 1.5), glass);
+        c.drawRRect(rr(16, 11, -14, 3), edge..color = Colors.white);
+      case 'van':
+        c.drawRRect(rr(17, 34, 0, 4).shift(const Offset(1, 2)), shadow);
+        c.drawRRect(rr(16, 32, 0, 4), body);
+        c.drawRRect(rr(12, 5, -11, 2), glass);
+        c.drawRRect(rr(12, 18, 4, 2), Paint()..color = color.withValues(alpha: 0.75));
+        c.drawRRect(rr(16, 32, 0, 4), edge);
+      case 'carrier':
+        // transportor auto cu mașini pe platformă
+        c.drawRRect(rr(18, 40, 2, 2).shift(const Offset(1, 2)), shadow);
+        c.drawRRect(rr(16, 10, -15, 3), body);
+        c.drawRRect(rr(12, 4, -18, 1.5), glass);
+        c.drawRRect(rr(17, 28, 6, 1.5), dark);
+        c.drawRRect(rr(11, 10, 0, 3), Paint()..color = const Color(0xFFE9EDF2));
+        c.drawRRect(rr(11, 10, 13, 3), Paint()..color = const Color(0xFF8D97A5));
+        c.drawRRect(rr(16, 10, -15, 3), edge);
+      default: // car
+        c.drawRRect(rr(15, 28, 0, 6).shift(const Offset(1, 2)), shadow);
+        c.drawRRect(rr(14, 27, 0, 6), body);
+        c.drawRRect(rr(11, 6, -6, 2.5), glass); // parbriz
+        c.drawRRect(rr(10, 7, 2, 2), Paint()..color = color.withValues(alpha: 0.7)); // plafon
+        c.drawRRect(rr(10, 3.5, 8.5, 1.5), glass..color = const Color(0xFF6E8DA8)); // lunetă
+        c.drawRRect(rr(14, 27, 0, 6), edge);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant VehiclePainter old) => old.style != style || old.color != color;
 }
 
 class Initials extends StatelessWidget {
@@ -289,6 +359,33 @@ class RideFlag extends StatelessWidget {
           color: start ? HM.asphalt : HM.crew,
           border: Border.all(color: HM.crew, width: 3),
         ),
+      ),
+    ]);
+  }
+}
+
+
+/// Un coleg pe hartă: vehiculul lui și numele dedesubt.
+class MemberPin extends StatelessWidget {
+  final Member m;
+  final String style;
+  const MemberPin({super.key, required this.m, required this.style});
+  @override
+  Widget build(BuildContext context) {
+    final c = m.live ? HM.crew : HM.textDim;
+    final first = m.name.trim().split(RegExp(r'\s+')).first;
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      SizedBox(
+        width: 44,
+        height: 44,
+        child: style == 'dot'
+            ? Center(child: Initials(name: m.name, color: c, size: 32))
+            : FittedBox(child: MePuck(heading: m.heading, navigating: false, style: style, color: c)),
+      ),
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        decoration: BoxDecoration(color: HM.asphalt.withValues(alpha: 0.88), borderRadius: BorderRadius.circular(8)),
+        child: Text(first, style: TextStyle(color: c, fontSize: 11, fontWeight: FontWeight.w800)),
       ),
     ]);
   }

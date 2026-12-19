@@ -16,8 +16,6 @@ class AppConfig {
   static const String _bundled = 'WktPeThZcTBkRGFtbWRReGhHMzhsa0FtN1VjeWo1dlg=';
 
   static String get tomtomKey {
-    final saved = prefs.getString('tomtom_key') ?? '';
-    if (saved.trim().isNotEmpty) return saved.trim();
     if (_buildKey.trim().isNotEmpty) return _buildKey.trim();
     return String.fromCharCodes(base64.decode(_bundled).reversed);
   }
@@ -64,6 +62,14 @@ class AppConfig {
     if (s == 'auto') return isNightNow ? 'night' : 'day';
     return s;
   }
+
+  /// Codul echipei: doar cine îl știe vede colegii, cursele și chatul.
+  static String get teamCode => (prefs.getString('team_code') ?? '').trim().toUpperCase();
+  static set teamCode(String v) => prefs.setString('team_code', v.trim().toUpperCase());
+
+  /// Cum apar eu și colegii pe hartă: 'dot', 'car', 'van', 'truck', 'carrier'.
+  static String get vehicle => prefs.getString('vehicle') ?? 'car';
+  static set vehicle(String v) => prefs.setString('vehicle', v);
 
   static String get voiceName => prefs.getString('voice_name') ?? '';
   static set voiceName(String v) => prefs.setString('voice_name', v);

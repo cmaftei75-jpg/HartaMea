@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../core/config.dart';
 import '../core/theme.dart';
+import '../services/cloud.dart';
 import '../services/location.dart';
 
 class Onboarding extends StatefulWidget {
@@ -13,6 +14,7 @@ class Onboarding extends StatefulWidget {
 
 class _OnboardingState extends State<Onboarding> {
   final _name = TextEditingController(text: AppConfig.driverName);
+  final _team = TextEditingController(text: AppConfig.teamCode);
   bool _busy = false;
 
   Future<void> _go() async {
@@ -22,6 +24,10 @@ class _OnboardingState extends State<Onboarding> {
     }
     setState(() => _busy = true);
     AppConfig.driverName = _name.text;
+    if (_team.text.trim().isNotEmpty) {
+      AppConfig.teamCode = _team.text;
+      Cloud.i.connect();
+    }
     await LocationHub.i.askPermissions();
     await LocationHub.i.start();
     AppConfig.onboarded = true;
@@ -74,6 +80,16 @@ class _OnboardingState extends State<Onboarding> {
             controller: _name,
             textCapitalization: TextCapitalization.words,
             decoration: const InputDecoration(labelText: 'Numele tău', prefixIcon: Icon(Icons.person_rounded, color: HM.signal)),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _team,
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(
+              labelText: 'Cod echipă (de la colegi)',
+              hintText: 'ex: SOFERI-RA',
+              prefixIcon: Icon(Icons.groups_rounded, color: HM.crew),
+            ),
           ),
           const SizedBox(height: 16),
           FilledButton(

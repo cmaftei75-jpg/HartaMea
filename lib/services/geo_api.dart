@@ -368,6 +368,17 @@ class GeoApi {
   // ---------------------------------------------------------------- trasee
 
   /// mode: 'car', 'pedestrian', 'bicycle'
+  /// Mai puține puncte pe traseu = hartă mai fluidă (păstrăm unul la ~10 m).
+  static List<LatLng> _thin(List<LatLng> pts) {
+    if (pts.length < 400) return pts;
+    final out = <LatLng>[pts.first];
+    for (var k = 1; k < pts.length - 1; k++) {
+      if (meters(out.last, pts[k]) >= 10) out.add(pts[k]);
+    }
+    out.add(pts.last);
+    return out;
+  }
+
   static Future<List<RouteOption>> routes(LatLng from, LatLng to,
       {double? heading, List<LatLng> via = const [], String mode = 'car'}) async {
     if (AppConfig.hasTomTom) {
@@ -425,13 +436,14 @@ class GeoApi {
           kind: (m['maneuver'] ?? '').toString(),
         );
       }).toList();
+      final thin = _thin(pts);
       out.add(RouteOption(
-        points: pts,
+        points: thin,
         lengthMeters: ((sum['lengthInMeters'] ?? 0) as num).toDouble(),
         travelSeconds: ((sum['travelTimeInSeconds'] ?? 0) as num).toInt(),
         trafficDelaySeconds: ((sum['trafficDelayInSeconds'] ?? 0) as num).toInt(),
         maneuvers: man,
-        cumulative: cumulativeOf(pts),
+        cumulative: cumulativeOf(thin),
         hasTraffic: car,
         label: idx == 0 ? 'Cel mai rapid' : 'Alternativă $idx',
       ));

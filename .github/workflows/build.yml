@@ -27,6 +27,9 @@ jobs:
       - name: Generate platform folders
         run: flutter create --platforms=android,ios --org com.hartamea --project-name hartamea .
 
+      - name: Patch Android project
+        run: python3 tool/patch_android.py
+
       - name: Stable signing key (so updates install over the old app)
         run: mkdir -p ~/.android && cp tool/debug.keystore ~/.android/debug.keystore
 

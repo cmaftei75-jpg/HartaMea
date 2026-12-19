@@ -36,6 +36,7 @@ class RoadWarner extends ChangeNotifier {
   LatLng? _lastFetch;
   DateTime _lastFetchAt = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _askTimer;
+  int _lastBucket = -2;
 
   void start() {
     LocationHub.i.addListener(_tick);
@@ -94,7 +95,9 @@ class RoadWarner extends ChangeNotifier {
       }
     }
     final show = (best != null && (_stage[best.id] ?? 0) >= 1) ? best : null;
-    if (show?.id != current?.id || show != null) {
+    final bucket = show == null ? -1 : (show.distance / 10).round();
+    if (show?.id != current?.id || bucket != _lastBucket) {
+      _lastBucket = bucket;
       current = show;
       notifyListeners();
     }

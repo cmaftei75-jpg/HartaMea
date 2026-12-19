@@ -4,6 +4,7 @@ import '../core/config.dart';
 import '../core/models.dart';
 import '../core/store.dart';
 import '../core/theme.dart';
+import '../services/cloud.dart';
 import '../services/geo_api.dart';
 import 'search_screen.dart';
 
@@ -205,6 +206,7 @@ class _RideEditorState extends State<RideEditor> {
       when: _when,
       note: _note.text.trim(),
       driver: AppConfig.driverName,
+      owner: Cloud.i.uid,
       path: path,
       lengthMeters: best?.lengthMeters ?? 0,
       durationSeconds: best?.travelSeconds ?? 0,

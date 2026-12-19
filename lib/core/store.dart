@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../services/cloud.dart';
 import 'config.dart';
 import 'models.dart';
 
@@ -50,13 +51,16 @@ class Store extends ChangeNotifier {
 
   // Alerte
   void addAlert(RoadAlert a) {
+    alerts.removeWhere((x) => x.id == a.id);
     alerts.add(a);
     _save('alerts', alerts);
+    Cloud.i.put('alerts', a.id, a.toJson());
   }
 
   void removeAlert(String id) {
     alerts.removeWhere((a) => a.id == id);
     _save('alerts', alerts);
+    Cloud.i.remove('alerts', id);
   }
 
   void pruneAlerts() {
@@ -74,11 +78,13 @@ class Store extends ChangeNotifier {
       places.add(p);
     }
     _save('places', places);
+    Cloud.i.put('places', p.id, p.toJson());
   }
 
   void removePlace(String id) {
     places.removeWhere((p) => p.id == id);
     _save('places', places);
+    Cloud.i.remove('places', id);
   }
 
   // Curse
@@ -91,11 +97,36 @@ class Store extends ChangeNotifier {
     }
     rides.sort((a, b) => a.when.compareTo(b.when));
     _save('rides', rides);
+    Cloud.i.put('rides', r.id, r.toJson());
   }
 
   void removeRide(String id) {
     rides.removeWhere((r) => r.id == id);
     _save('rides', rides);
+    Cloud.i.remove('rides', id);
+  }
+
+  // Date venite de la echipă (Firebase) — înlocuiesc lista locală.
+  void setRemoteRides(List<Ride> list) {
+    rides
+      ..clear()
+      ..addAll(list.where((r) => r.when.isAfter(DateTime.now().subtract(const Duration(hours: 18)))));
+    rides.sort((a, b) => a.when.compareTo(b.when));
+    _save('rides', rides);
+  }
+
+  void setRemoteAlerts(List<RoadAlert> list) {
+    alerts
+      ..clear()
+      ..addAll(list);
+    _save('alerts', alerts);
+  }
+
+  void setRemotePlaces(List<SavedPlace> list) {
+    places
+      ..clear()
+      ..addAll(list);
+    _save('places', places);
   }
 
   // Recente

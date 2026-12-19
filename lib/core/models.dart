@@ -138,6 +138,7 @@ class Ride {
   DateTime when;
   String note;
   String driver;
+  String owner;
   List<LatLng> path;
   double lengthMeters;
   int durationSeconds;
@@ -148,6 +149,7 @@ class Ride {
     required this.when,
     this.note = '',
     this.driver = '',
+    this.owner = '',
     this.path = const [],
     this.lengthMeters = 0,
     this.durationSeconds = 0,
@@ -160,6 +162,7 @@ class Ride {
         'when': when.toIso8601String(),
         'note': note,
         'driver': driver,
+        'owner': owner,
         'path': path.map(ll).toList(),
         'len': lengthMeters,
         'dur': durationSeconds,
@@ -171,6 +174,7 @@ class Ride {
         when: DateTime.parse(j['when']),
         note: j['note'] ?? '',
         driver: j['driver'] ?? '',
+        owner: j['owner'] ?? '',
         path: ((j['path'] as List?) ?? []).map(llFrom).toList(),
         lengthMeters: ((j['len'] ?? 0) as num).toDouble(),
         durationSeconds: ((j['dur'] ?? 0) as num).toInt(),
@@ -241,4 +245,28 @@ class RouteOption {
   });
 
   DateTime get arrival => DateTime.now().add(Duration(seconds: travelSeconds));
+}
+
+/// Un coleg din echipă, cu poziția lui live.
+class Member {
+  final String uid;
+  final String name;
+  final LatLng? point;
+  final double heading;
+  final double speedKmh;
+  final DateTime? at;
+  const Member({required this.uid, required this.name, this.point, this.heading = -1, this.speedKmh = 0, this.at});
+
+  Duration get age => at == null ? const Duration(days: 999) : DateTime.now().difference(at!);
+  bool get live => age < const Duration(minutes: 10);
+}
+
+class ChatMessage {
+  final String id;
+  final String chat;
+  final String from;
+  final String fromName;
+  final String text;
+  final DateTime at;
+  const ChatMessage({required this.id, required this.chat, required this.from, required this.fromName, required this.text, required this.at});
 }
