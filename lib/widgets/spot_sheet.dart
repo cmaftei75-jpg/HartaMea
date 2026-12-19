@@ -48,7 +48,7 @@ class _SpotSheetState extends State<SpotSheet> {
     final nav = TurnByTurn.i;
     if (nav.active && nav.destination != null) {
       final via = [...nav.stops.map((s) => s.point), widget.spot.point];
-      final withStop = await GeoApi.routes(here, nav.destination!.point, heading: LocationHub.i.heading, via: via);
+      final withStop = await GeoApi.routes(here, nav.destination!.point, heading: LocationHub.i.heading, via: via, mode: nav.mode);
       if (withStop.isNotEmpty) detour = withStop.first.travelSeconds - nav.remainingSeconds;
     }
     if (!mounted) return;

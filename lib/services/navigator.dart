@@ -20,6 +20,7 @@ class TurnByTurn extends ChangeNotifier {
 
   Spot? destination;
   List<Spot> stops = [];
+  String mode = 'car';
   RouteOption? route;
   bool active = false;
   int nextIdx = 1;
@@ -113,7 +114,8 @@ class TurnByTurn extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> start(Spot dest, RouteOption r, {List<Spot> via = const []}) async {
+  Future<void> start(Spot dest, RouteOption r, {List<Spot> via = const [], String mode = 'car'}) async {
+    this.mode = mode;
     destination = dest;
     stops = [...via];
     route = r;
@@ -138,7 +140,7 @@ class TurnByTurn extends ChangeNotifier {
     final dest = destination;
     if (!active || here == null || dest == null) return false;
     final via = [...stops, s];
-    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: via.map((e) => e.point).toList());
+    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: via.map((e) => e.point).toList(), mode: mode);
     if (opts.isEmpty || !active) return false;
     stops = via;
     route = opts.first;
@@ -182,7 +184,7 @@ class TurnByTurn extends ChangeNotifier {
     remainingSeconds = r.lengthMeters > 0 ? (r.travelSeconds * remaining / r.lengthMeters).round() : 0;
 
     // Ieșit de pe traseu?
-    if (bestD > 60) {
+    if (bestD > (mode == 'car' ? 60 : 35)) {
       _offCount++;
       if (_offCount >= 3 && !rerouting) _reroute(here);
     } else {
@@ -226,7 +228,7 @@ class TurnByTurn extends ChangeNotifier {
     if (dest == null) return;
     rerouting = true;
     notifyListeners();
-    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: stops.map((s) => s.point).toList());
+    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: stops.map((s) => s.point).toList(), mode: mode);
     rerouting = false;
     if (opts.isNotEmpty && active) {
       route = opts.first;
@@ -243,7 +245,7 @@ class TurnByTurn extends ChangeNotifier {
     final here = LocationHub.i.here;
     final dest = destination;
     if (!active || here == null || dest == null || !AppConfig.hasTomTom) return;
-    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: stops.map((s) => s.point).toList());
+    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: stops.map((s) => s.point).toList(), mode: mode);
     if (opts.isEmpty || !active) return;
     final best = opts.first;
     if (best.travelSeconds + 180 < remainingSeconds) {

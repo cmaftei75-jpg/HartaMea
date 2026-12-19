@@ -367,15 +367,20 @@ class GeoApi {
 
   // ---------------------------------------------------------------- trasee
 
-  static Future<List<RouteOption>> routes(LatLng from, LatLng to, {double? heading, List<LatLng> via = const []}) async {
+  /// mode: 'car', 'pedestrian', 'bicycle'
+  static Future<List<RouteOption>> routes(LatLng from, LatLng to,
+      {double? heading, List<LatLng> via = const [], String mode = 'car'}) async {
     if (AppConfig.hasTomTom) {
-      final r = await _tomtomRoutes(from, to, 'ro-RO', heading, via) ?? await _tomtomRoutes(from, to, 'en-GB', heading, via);
+      final r = await _tomtomRoutes(from, to, 'ro-RO', heading, via, mode) ??
+          await _tomtomRoutes(from, to, 'en-GB', heading, via, mode);
       if (r != null && r.isNotEmpty) return r;
     }
-    return _osrmRoutes(from, to, via);
+    return _osrmRoutes(from, to, via, mode);
   }
 
-  static Future<List<RouteOption>?> _tomtomRoutes(LatLng a, LatLng b, String lang, double? heading, List<LatLng> via) async {
+  static Future<List<RouteOption>?> _tomtomRoutes(
+      LatLng a, LatLng b, String lang, double? heading, List<LatLng> via, String mode) async {
+    final car = mode == 'car';
     final avoid = <String>[
       if (AppConfig.avoidTolls) 'avoid=tollRoads',
       if (AppConfig.avoidFerries) 'avoid=ferries',
@@ -385,15 +390,16 @@ class GeoApi {
         '${[a, ...via, b].map((p) => '${p.latitude},${p.longitude}').join(':')}/json';
     final q = [
       'key=$_key',
-      'traffic=true',
+      'traffic=$car',
+      'travelMode=$mode',
       'maxAlternatives=${via.isEmpty ? 2 : 0}',
       'instructionsType=text',
       'language=$lang',
       'routeRepresentation=polyline',
       'computeTravelTimeFor=all',
-      'sectionType=traffic',
-      if (heading != null && heading >= 0) 'vehicleHeading=${heading.round() % 360}',
-      ...avoid,
+      if (car) 'sectionType=traffic',
+      if (car && heading != null && heading >= 0) 'vehicleHeading=${heading.round() % 360}',
+      if (car) ...avoid,
     ].join('&');
     final j = await _get(Uri.parse('$base?$q'));
     if (j == null) return null;
@@ -426,16 +432,19 @@ class GeoApi {
         trafficDelaySeconds: ((sum['trafficDelayInSeconds'] ?? 0) as num).toInt(),
         maneuvers: man,
         cumulative: cumulativeOf(pts),
-        hasTraffic: true,
+        hasTraffic: car,
         label: idx == 0 ? 'Cel mai rapid' : 'Alternativă $idx',
       ));
     }
     return out;
   }
 
-  static Future<List<RouteOption>> _osrmRoutes(LatLng a, LatLng b, List<LatLng> via) async {
+  static Future<List<RouteOption>> _osrmRoutes(LatLng a, LatLng b, List<LatLng> via, String mode) async {
     final path = [a, ...via, b].map((p) => '${p.longitude},${p.latitude}').join(';');
-    final j = await _get(Uri.https('router.project-osrm.org', '/route/v1/driving/$path', {
+    final uri = mode == 'car'
+        ? Uri.https('router.project-osrm.org', '/route/v1/driving/$path')
+        : Uri.https('routing.openstreetmap.de', '/routed-${mode == 'bicycle' ? 'bike' : 'foot'}/route/v1/driving/$path');
+    final j = await _get(uri.replace(queryParameters: {
       'alternatives': via.isEmpty ? '2' : 'false',
       'overview': 'full',
       'geometries': 'geojson',

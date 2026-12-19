@@ -37,6 +37,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   Spot? _target;
   List<RouteOption> _options = [];
   final List<Spot> _stops = [];
+  String _mode = 'car';
   int _chosen = 0;
   bool _loadingRoutes = false;
 
@@ -123,6 +124,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   }
 
   double _navZoom() {
+    if (nav.mode != 'car') return 17.2;
     final v = loc.speedKmh;
     if (v > 100) return 14.2;
     if (v > 60) return 15.2;
@@ -163,7 +165,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
       return;
     }
     setState(() => _loadingRoutes = true);
-    final opts = await GeoApi.routes(here, t.point, heading: loc.heading, via: _stops.map((e) => e.point).toList());
+    final opts = await GeoApi.routes(here, t.point, heading: loc.heading, via: _stops.map((e) => e.point).toList(), mode: _mode);
     if (!mounted) return;
     setState(() {
       _options = opts;
@@ -187,7 +189,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
     if (t == null || _options.isEmpty) return;
     HapticFeedback.mediumImpact();
     _follow = true;
-    await nav.start(t, _options[_chosen], via: [..._stops]);
+    await nav.start(t, _options[_chosen], via: [..._stops], mode: _mode);
     setState(() {
       _options = [];
     });
@@ -785,7 +787,7 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
         // Butoane dreapta
         Positioned(
           right: 14,
-          bottom: (_target != null && !navigating) ? 300 : (navigating ? 140 : 28),
+          bottom: (_target != null && !navigating) ? 352 : (navigating ? 140 : 28),
           child: Column(children: [
             _RoundBtn(icon: Icons.layers_rounded, onTap: _openLayers),
             const SizedBox(height: 10),
@@ -820,6 +822,11 @@ class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
               chosen: _chosen,
               loading: _loadingRoutes,
               onChoose: (k) => setState(() => _chosen = k),
+              mode: _mode,
+              onMode: (m) {
+                setState(() => _mode = m);
+                _computeRoutes();
+              },
               onRoutes: _computeRoutes,
               onStart: _startNav,
               onClose: _clearTarget,
@@ -947,6 +954,8 @@ class _RoutePanel extends StatelessWidget {
   final int chosen;
   final bool loading;
   final ValueChanged<int> onChoose;
+  final String mode;
+  final ValueChanged<String> onMode;
   final VoidCallback onRoutes;
   final VoidCallback onStart;
   final VoidCallback onClose;
@@ -957,6 +966,8 @@ class _RoutePanel extends StatelessWidget {
     required this.chosen,
     required this.loading,
     required this.onChoose,
+    required this.mode,
+    required this.onMode,
     required this.onRoutes,
     required this.onStart,
     required this.onClose,
@@ -986,6 +997,29 @@ class _RoutePanel extends StatelessWidget {
           ),
           IconButton(onPressed: onSave, icon: Icon(Icons.bookmark_add_outlined, color: HM.panelText), tooltip: 'Salvează locul'),
           IconButton(onPressed: onClose, icon: Icon(Icons.close_rounded, color: HM.panelText)),
+        ]),
+        SizedBox(height: 10),
+        Row(children: [
+          for (final m in [('car', Icons.directions_car_rounded, 'Mașină'), ('pedestrian', Icons.directions_walk_rounded, 'Pe jos'), ('bicycle', Icons.directions_bike_rounded, 'Bicicletă')])
+            Padding(
+              padding: EdgeInsets.only(right: 8),
+              child: GestureDetector(
+                onTap: () => onMode(m.$1),
+                child: AnimatedContainer(
+                  duration: Duration(milliseconds: 150),
+                  padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: mode == m.$1 ? HM.signal : HM.panelHigh,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(m.$2, size: 18, color: mode == m.$1 ? Colors.black : HM.panelText),
+                    SizedBox(width: 6),
+                    Text(m.$3, style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13, color: mode == m.$1 ? Colors.black : HM.panelText)),
+                  ]),
+                ),
+              ),
+            ),
         ]),
         SizedBox(height: 12),
         if (loading)
@@ -1049,7 +1083,7 @@ class _RouteCard extends StatelessWidget {
           Text('${fmtDistance(option.lengthMeters)} · sosire ${fmtClock(option.arrival)}', style: Theme.of(context).textTheme.bodySmall?.copyWith(color: HM.panelDim)),
           Spacer(),
           if (!option.hasTraffic)
-            Text('fără trafic live', style: TextStyle(fontSize: 11.5, color: HM.panelDim))
+            Text(option.label, style: TextStyle(fontSize: 11.5, color: HM.panelDim))
           else if (delay > 60)
             Text('+${fmtDuration(delay)} din trafic', style: TextStyle(fontSize: 11.5, color: HM.jam, fontWeight: FontWeight.w700))
           else
