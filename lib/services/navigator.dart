@@ -19,6 +19,7 @@ class TurnByTurn extends ChangeNotifier {
   bool _ttsReady = false;
 
   Spot? destination;
+  List<Spot> stops = [];
   RouteOption? route;
   bool active = false;
   int nextIdx = 1;
@@ -36,12 +37,72 @@ class TurnByTurn extends ChangeNotifier {
 
   Future<void> _initTts() async {
     if (_ttsReady) return;
-    try {
-      await _tts.setLanguage('ro-RO');
-      await _tts.setSpeechRate(0.5);
-      await _tts.awaitSpeakCompletion(false);
-    } catch (_) {}
     _ttsReady = true;
+    try {
+      // Motorul Google (același folosit de Google Maps), dacă e pe telefon.
+      final engines = await _tts.getEngines;
+      if (engines is List && engines.contains('com.google.android.tts')) {
+        await _tts.setEngine('com.google.android.tts');
+      }
+      await _tts.setLanguage('ro-RO');
+      await _tts.setSpeechRate(0.52);
+      await _tts.setPitch(1.0);
+      await _tts.awaitSpeakCompletion(false);
+      final voice = await bestVoice();
+      if (voice != null) await _tts.setVoice(voice);
+    } catch (_) {}
+  }
+
+  /// Vocile românești disponibile pe telefon (ale motorului Google).
+  Future<List<Map<String, String>>> romanianVoices() async {
+    try {
+      final v = await _tts.getVoices;
+      if (v is! List) return [];
+      return v
+          .map((e) => Map<String, String>.from((e as Map).map((k, val) => MapEntry('$k', '$val'))))
+          .where((m) => (m['locale'] ?? '').toLowerCase().replaceAll('_', '-').startsWith('ro'))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<Map<String, String>?> bestVoice() async {
+    final list = await romanianVoices();
+    if (list.isEmpty) return null;
+    final chosen = AppConfig.voiceName;
+    if (chosen.isNotEmpty) {
+      for (final v in list) {
+        if (v['name'] == chosen) return {'name': v['name']!, 'locale': v['locale']!};
+      }
+    }
+    // Vocile "network" sunt cele naturale, ca în Google Maps.
+    list.sort((a, b) {
+      int q(Map<String, String> m) {
+        final n = (m['name'] ?? '').toLowerCase();
+        if (n.contains('network')) return 0;
+        if (n.contains('local')) return 1;
+        return 2;
+      }
+
+      return q(a).compareTo(q(b));
+    });
+    return {'name': list.first['name']!, 'locale': list.first['locale']!};
+  }
+
+  Future<void> useVoice(String name, String locale) async {
+    AppConfig.voiceName = name;
+    try {
+      await _tts.setVoice({'name': name, 'locale': locale});
+    } catch (_) {}
+  }
+
+  Future<void> speakNow(String text) async {
+    await _initTts();
+    try {
+      await _tts.stop();
+      await _tts.speak(text);
+    } catch (_) {}
   }
 
   Future<void> say(String text) async {
@@ -52,8 +113,9 @@ class TurnByTurn extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> start(Spot dest, RouteOption r) async {
+  Future<void> start(Spot dest, RouteOption r, {List<Spot> via = const []}) async {
     destination = dest;
+    stops = [...via];
     route = r;
     active = true;
     nextIdx = r.maneuvers.length > 1 ? 1 : 0;
@@ -70,10 +132,29 @@ class TurnByTurn extends ChangeNotifier {
     _trafficTimer = Timer.periodic(const Duration(minutes: 5), (_) => _refreshTraffic());
   }
 
+  /// Adaugă o oprire pe drum și recalculează traseul.
+  Future<bool> addStop(Spot s) async {
+    final here = LocationHub.i.here;
+    final dest = destination;
+    if (!active || here == null || dest == null) return false;
+    final via = [...stops, s];
+    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: via.map((e) => e.point).toList());
+    if (opts.isEmpty || !active) return false;
+    stops = via;
+    route = opts.first;
+    nextIdx = route!.maneuvers.length > 1 ? 1 : 0;
+    _progressIdx = 0;
+    _spoken.clear();
+    say('Am adăugat oprirea ${s.name}.');
+    notifyListeners();
+    return true;
+  }
+
   void stop() {
     active = false;
     route = null;
     destination = null;
+    stops = [];
     LocationHub.i.removeListener(_onMove);
     _trafficTimer?.cancel();
     notifyListeners();
@@ -126,6 +207,12 @@ class TurnByTurn extends ChangeNotifier {
       }
     }
 
+    // Am ajuns la o oprire intermediară?
+    if (stops.isNotEmpty && meters(here, stops.first.point) < 45) {
+      final s = stops.removeAt(0);
+      say('Ați ajuns la ${s.name}.');
+    }
+
     if (remaining < 35) {
       say('Ați ajuns la destinație.');
       stop();
@@ -139,7 +226,7 @@ class TurnByTurn extends ChangeNotifier {
     if (dest == null) return;
     rerouting = true;
     notifyListeners();
-    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading);
+    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: stops.map((s) => s.point).toList());
     rerouting = false;
     if (opts.isNotEmpty && active) {
       route = opts.first;
@@ -156,7 +243,7 @@ class TurnByTurn extends ChangeNotifier {
     final here = LocationHub.i.here;
     final dest = destination;
     if (!active || here == null || dest == null || !AppConfig.hasTomTom) return;
-    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading);
+    final opts = await GeoApi.routes(here, dest.point, heading: LocationHub.i.heading, via: stops.map((s) => s.point).toList());
     if (opts.isEmpty || !active) return;
     final best = opts.first;
     if (best.travelSeconds + 180 < remainingSeconds) {

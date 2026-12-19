@@ -19,6 +19,15 @@ class HM {
 
   static const radius = 18.0;
 
+  /// Controalele de pe hartă se albesc ziua, ca la Google Maps.
+  static bool lightMap = false;
+  static Color get panel => lightMap ? Colors.white : surface;
+  static Color get panelHigh => lightMap ? const Color(0xFFF1F3F5) : surfaceHigh;
+  static Color get panelLine => lightMap ? const Color(0xFFE1E5EA) : line;
+  static Color get panelText => lightMap ? const Color(0xFF1B1F24) : text;
+  static Color get panelDim => lightMap ? const Color(0xFF5F6B78) : textDim;
+  static Color get panelShadow => lightMap ? const Color(0x33000000) : Colors.black54;
+
   static ThemeData dark() {
     final scheme = ColorScheme.fromSeed(
       seedColor: signal,

@@ -101,6 +101,15 @@ class _SearchScreenState extends State<SearchScreen> {
               subtitle: 'Unde sunt acum',
               onTap: () => _choose(Spot('Locația mea', '', LocationHub.i.here!)),
             ),
+          if (showingDefault)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(8, 10, 8, 4),
+              child: Text(
+                'Nu găsești un loc? În Google Maps apasă Distribuie → Copiază linkul și lipește-l aici. '
+                'Merg și coordonate, ex: 48.3537, 11.7861.',
+                style: TextStyle(color: HM.textDim, fontSize: 12.5),
+              ),
+            ),
           if (showingDefault && saved.isNotEmpty) ...[
             const _Header('Locuri salvate'),
             ...saved.map((p) => _Row(

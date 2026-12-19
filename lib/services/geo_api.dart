@@ -62,19 +62,145 @@ class GeoApi {
   static Future<List<Spot>> search(String query, {LatLng? near}) async {
     final q = query.trim();
     if (q.length < 2) return [];
-    if (AppConfig.hasTomTom) {
-      final params = {
-        'key': _key,
-        'limit': '10',
-        'language': 'de-DE',
-        'typeahead': 'true',
-        if (near != null) 'lat': '${near.latitude}',
-        if (near != null) 'lon': '${near.longitude}',
-      };
-      final j = await _get(Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(q)}.json', params));
-      if (j != null) return _tomtomResults(j);
+
+    // 1) Coordonate lipite direct: "48.35, 11.78"
+    final coord = RegExp(r'^\s*(-?\d{1,2}\.\d+)\s*[,; ]\s*(-?\d{1,3}\.\d+)\s*$').firstMatch(q);
+    if (coord != null) {
+      final p = LatLng(double.parse(coord.group(1)!), double.parse(coord.group(2)!));
+      final addr = await reverse(p);
+      return [Spot(addr.isEmpty ? 'Punct ${p.latitude.toStringAsFixed(5)}, ${p.longitude.toStringAsFixed(5)}' : addr, 'Coordonate', p)];
     }
-    return _photon(q, near: near);
+
+    // 2) Link de Google Maps (Distribuie → Copiază linkul)
+    if (q.contains('goo.gl') || q.contains('google.') || q.contains('maps.app')) {
+      final s = await _fromGoogleLink(q);
+      if (s != null) return [s];
+    }
+
+    // 3) Căutăm în paralel: TomTom + OpenStreetMap (Photon + Nominatim)
+    final futures = <Future<List<Spot>>>[
+      if (AppConfig.hasTomTom) _tomtomSearch(q, near),
+      _photon(q, near: near),
+      _nominatim(q, near: near),
+    ];
+    final all = await Future.wait(futures);
+    final out = <Spot>[];
+    for (final list in all) {
+      for (final s in list) {
+        final dup = out.any((o) =>
+            meters(o.point, s.point) < 60 ||
+            (o.name.toLowerCase() == s.name.toLowerCase() && meters(o.point, s.point) < 400));
+        if (!dup) out.add(s);
+      }
+    }
+    // Potrivirea exactă a numelui urcă prima.
+    final ql = q.toLowerCase();
+    int score(Spot s) {
+      final n = s.name.toLowerCase();
+      if (n == ql) return 0;
+      if (n.startsWith(ql)) return 1;
+      if (n.contains(ql)) return 2;
+      return 3;
+    }
+
+    final indexed = out.asMap().entries.toList()
+      ..sort((a, b) {
+        final c = score(a.value).compareTo(score(b.value));
+        return c != 0 ? c : a.key.compareTo(b.key);
+      });
+    return indexed.map((e) => e.value).take(15).toList();
+  }
+
+  static Future<List<Spot>> _tomtomSearch(String q, LatLng? near) async {
+    final params = {
+      'key': _key,
+      'limit': '10',
+      'language': 'de-DE',
+      'typeahead': 'true',
+      'idxSet': 'POI,PAD,Addr,Str,Geo,XStr',
+      'openingHours': 'nextSevenDays',
+      if (near != null) 'lat': '${near.latitude}',
+      if (near != null) 'lon': '${near.longitude}',
+    };
+    final j = await _get(Uri.https('api.tomtom.com', '/search/2/search/${Uri.encodeComponent(q)}.json', params));
+    return j == null ? [] : _tomtomResults(j);
+  }
+
+  static Future<List<Spot>> _nominatim(String q, {LatLng? near}) async {
+    try {
+      final params = {
+        'q': q,
+        'format': 'jsonv2',
+        'limit': '8',
+        'addressdetails': '1',
+        'accept-language': 'de,ro,en',
+        if (near != null) 'viewbox': '${near.longitude - 3},${near.latitude + 2},${near.longitude + 3},${near.latitude - 2}',
+      };
+      final r = await http
+          .get(Uri.https('nominatim.openstreetmap.org', '/search', params), headers: _ua)
+          .timeout(const Duration(seconds: 12));
+      if (r.statusCode != 200) return [];
+      final list = jsonDecode(utf8.decode(r.bodyBytes)) as List;
+      return list.map((e) {
+        final m = e as Map;
+        final display = (m['display_name'] ?? '').toString();
+        final name = (m['name'] ?? '').toString();
+        final parts = display.split(', ');
+        return Spot(
+          name.isNotEmpty ? name : parts.first,
+          parts.skip(1).take(4).join(', '),
+          LatLng(double.parse(m['lat'].toString()), double.parse(m['lon'].toString())),
+        );
+      }).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Deschide linkul scurt de Google Maps și scoate coordonatele din adresa finală.
+  static Future<Spot?> _fromGoogleLink(String text) async {
+    final m = RegExp(r'https?://\S+').firstMatch(text);
+    if (m == null) return null;
+    var url = m.group(0)!;
+    try {
+      final client = http.Client();
+      for (var hop = 0; hop < 6; hop++) {
+        final req = http.Request('GET', Uri.parse(url))..followRedirects = false;
+        req.headers.addAll(_ua);
+        final res = await client.send(req).timeout(const Duration(seconds: 10));
+        final loc = res.headers['location'];
+        if (res.isRedirect && loc != null) {
+          url = Uri.parse(url).resolve(loc).toString();
+          continue;
+        }
+        break;
+      }
+      client.close();
+    } catch (_) {}
+    String decoded;
+    try {
+      decoded = Uri.decodeFull(url);
+    } catch (_) {
+      decoded = url;
+    }
+    LatLng? p;
+    String name = '';
+    final bang = RegExp(r'!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)').firstMatch(decoded);
+    final at = RegExp(r'@(-?\d+\.\d+),(-?\d+\.\d+)').firstMatch(decoded);
+    final qq = RegExp(r'[?&](?:q|query|ll|destination)=(-?\d+\.\d+),\s*(-?\d+\.\d+)').firstMatch(decoded);
+    final hit = bang ?? qq ?? at;
+    if (hit != null) p = LatLng(double.parse(hit.group(1)!), double.parse(hit.group(2)!));
+    final place = RegExp(r'/place/([^/@]+)').firstMatch(decoded);
+    if (place != null) name = place.group(1)!.replaceAll('+', ' ');
+    if (p == null) {
+      if (name.isNotEmpty) {
+        final r = await search(name);
+        return r.isNotEmpty ? r.first : null;
+      }
+      return null;
+    }
+    if (name.isEmpty) name = await reverse(p);
+    return Spot(name.isEmpty ? 'Locație din Google Maps' : name, 'Din Google Maps', p);
   }
 
   static Future<List<Spot>> nearbyCategory(PoiCategory cat, LatLng near, {int radius = 15000}) async {
@@ -86,10 +212,31 @@ class GeoApi {
       'radius': '$radius',
       'categorySet': '${cat.id}',
       'limit': '25',
+      'openingHours': 'nextSevenDays',
       'language': 'de-DE',
     }));
     if (j == null) return [];
     return _tomtomResults(j);
+  }
+
+  /// Ce e exact unde ai apăsat pe hartă (magazin, benzinărie...).
+  static Future<Spot?> poiAt(LatLng p) async {
+    if (AppConfig.hasTomTom) {
+      final j = await _get(Uri.https('api.tomtom.com', '/search/2/nearbySearch/.json', {
+        'key': _key,
+        'lat': '${p.latitude}',
+        'lon': '${p.longitude}',
+        'radius': '70',
+        'limit': '3',
+        'language': 'de-DE',
+        'openingHours': 'nextSevenDays',
+      }));
+      if (j != null) {
+        final r = _tomtomResults(j);
+        if (r.isNotEmpty) return r.first;
+      }
+    }
+    return null;
   }
 
   /// Caută de-a lungul traseului (ex: benzinării pe drum).
@@ -132,14 +279,51 @@ class GeoApi {
       final free = (addr['freeformAddress'] ?? '') as String;
       final name = (poi?['name'] as String?) ?? free;
       final cats = (poi?['categories'] as List?)?.cast<String>() ?? const [];
+      final brands = (poi?['brands'] as List?) ?? const [];
+      final hours = _openingHours(poi?['openingHours'] as Map?);
       return Spot(
         name,
         poi != null ? free : '${addr['municipality'] ?? ''} ${addr['country'] ?? ''}'.trim(),
         LatLng((pos['lat'] as num).toDouble(), (pos['lon'] as num).toDouble()),
-        category: cats.isNotEmpty ? cats.first : '',
+        category: cats.isNotEmpty ? cats.first : (brands.isNotEmpty ? '${(brands.first as Map)['name']}' : ''),
         distanceMeters: (m['dist'] as num?)?.toDouble(),
+        phone: (poi?['phone'] ?? '').toString(),
+        url: (poi?['url'] ?? '').toString(),
+        hours: hours.$1,
+        openNow: hours.$2,
       );
     }).toList();
+  }
+
+  /// Programul de azi din TomTom: ("07:00–22:00", deschis acum?)
+  static (String, bool?) _openingHours(Map? oh) {
+    if (oh == null) return ('', null);
+    final ranges = (oh['timeRanges'] as List?) ?? const [];
+    if (ranges.isEmpty) return ('', null);
+    final now = DateTime.now();
+    String hm(Map t) => '${'${t['hour']}'.padLeft(2, '0')}:${'${t['minute']}'.padLeft(2, '0')}';
+    DateTime dt(Map t) {
+      final d = t['date'].toString().split('-');
+      return DateTime(int.parse(d[0]), int.parse(d[1]), int.parse(d[2]), t['hour'] as int, t['minute'] as int);
+    }
+
+    bool? open = false;
+    String today = '';
+    for (final r in ranges) {
+      final m = r as Map;
+      final s = m['startTime'] as Map, e = m['endTime'] as Map;
+      try {
+        final a = dt(s), b = dt(e);
+        if (a.day == now.day && a.month == now.month) today = today.isEmpty ? '${hm(s)}–${hm(e)}' : '$today, ${hm(s)}–${hm(e)}';
+        if (now.isAfter(a) && now.isBefore(b)) {
+          open = true;
+          if (b.difference(a).inHours >= 23) today = 'Non-stop';
+        }
+      } catch (_) {
+        open = null;
+      }
+    }
+    return (today, open);
   }
 
   static Future<List<Spot>> _photon(String q, {LatLng? near}) async {
@@ -183,26 +367,26 @@ class GeoApi {
 
   // ---------------------------------------------------------------- trasee
 
-  static Future<List<RouteOption>> routes(LatLng from, LatLng to, {double? heading}) async {
+  static Future<List<RouteOption>> routes(LatLng from, LatLng to, {double? heading, List<LatLng> via = const []}) async {
     if (AppConfig.hasTomTom) {
-      final r = await _tomtomRoutes(from, to, 'ro-RO', heading) ?? await _tomtomRoutes(from, to, 'en-GB', heading);
+      final r = await _tomtomRoutes(from, to, 'ro-RO', heading, via) ?? await _tomtomRoutes(from, to, 'en-GB', heading, via);
       if (r != null && r.isNotEmpty) return r;
     }
-    return _osrmRoutes(from, to);
+    return _osrmRoutes(from, to, via);
   }
 
-  static Future<List<RouteOption>?> _tomtomRoutes(LatLng a, LatLng b, String lang, double? heading) async {
+  static Future<List<RouteOption>?> _tomtomRoutes(LatLng a, LatLng b, String lang, double? heading, List<LatLng> via) async {
     final avoid = <String>[
       if (AppConfig.avoidTolls) 'avoid=tollRoads',
       if (AppConfig.avoidFerries) 'avoid=ferries',
       if (AppConfig.avoidMotorways) 'avoid=motorways',
     ];
     final base = 'https://api.tomtom.com/routing/1/calculateRoute/'
-        '${a.latitude},${a.longitude}:${b.latitude},${b.longitude}/json';
+        '${[a, ...via, b].map((p) => '${p.latitude},${p.longitude}').join(':')}/json';
     final q = [
       'key=$_key',
       'traffic=true',
-      'maxAlternatives=2',
+      'maxAlternatives=${via.isEmpty ? 2 : 0}',
       'instructionsType=text',
       'language=$lang',
       'routeRepresentation=polyline',
@@ -249,10 +433,10 @@ class GeoApi {
     return out;
   }
 
-  static Future<List<RouteOption>> _osrmRoutes(LatLng a, LatLng b) async {
-    final j = await _get(Uri.https('router.project-osrm.org',
-        '/route/v1/driving/${a.longitude},${a.latitude};${b.longitude},${b.latitude}', {
-      'alternatives': '2',
+  static Future<List<RouteOption>> _osrmRoutes(LatLng a, LatLng b, List<LatLng> via) async {
+    final path = [a, ...via, b].map((p) => '${p.longitude},${p.latitude}').join(';');
+    final j = await _get(Uri.https('router.project-osrm.org', '/route/v1/driving/$path', {
+      'alternatives': via.isEmpty ? '2' : 'false',
       'overview': 'full',
       'geometries': 'geojson',
       'steps': 'true',

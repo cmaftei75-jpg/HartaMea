@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/config.dart';
 import '../core/theme.dart';
 import '../services/location.dart';
+import '../services/navigator.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -29,6 +30,50 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       );
 
+  Future<void> _pickVoice() async {
+    final voices = await TurnByTurn.i.romanianVoices();
+    if (!mounted) return;
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+          child: voices.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.all(28),
+                  child: Text(
+                    'Nu am găsit voci românești. Instalează „Servicii Google de redare vocală” din Play Store, '
+                    'apoi în Setări telefon → Accesibilitate → Redare text în vorbire, alege Google și descarcă limba română.',
+                  ),
+                )
+              : ListView(shrinkWrap: true, children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
+                    child: Text('Atinge o voce ca s-o asculți', style: TextStyle(color: HM.textDim)),
+                  ),
+                  for (var k = 0; k < voices.length; k++)
+                    ListTile(
+                      leading: Icon(
+                        AppConfig.voiceName == voices[k]['name'] ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded,
+                        color: HM.signal,
+                      ),
+                      title: Text('Vocea ${k + 1}${(voices[k]['name'] ?? '').contains('network') ? ' · naturală' : ''}',
+                          style: const TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: Text(voices[k]['name'] ?? '', style: const TextStyle(color: HM.textDim, fontSize: 12)),
+                      onTap: () async {
+                        await TurnByTurn.i.useVoice(voices[k]['name']!, voices[k]['locale']!);
+                        await TurnByTurn.i.speakNow('Peste 300 de metri, virați la dreapta.');
+                        if (mounted) setState(() {});
+                        if (ctx.mounted) (ctx as Element).markNeedsBuild();
+                      },
+                    ),
+                ]),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -43,6 +88,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         _section('Navigație'),
         _switch('Ghidaj vocal', 'Instrucțiuni în română, viraj cu viraj', AppConfig.voiceOn, (v) => AppConfig.voiceOn = v),
+        const SizedBox(height: 8),
+        Card(
+          child: ListTile(
+            leading: const Icon(Icons.record_voice_over_rounded, color: HM.signal),
+            title: const Text('Vocea navigației', style: TextStyle(fontWeight: FontWeight.w700)),
+            subtitle: Text(AppConfig.voiceName.isEmpty ? 'Automat (vocea Google)' : AppConfig.voiceName,
+                style: const TextStyle(color: HM.textDim, fontSize: 12.5)),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: _pickVoice,
+          ),
+        ),
         const SizedBox(height: 8),
         _switch('Evită taxele de drum', 'Vignete, autostrăzi cu plată', AppConfig.avoidTolls, (v) => AppConfig.avoidTolls = v),
         const SizedBox(height: 8),
@@ -73,8 +129,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         TextField(
           controller: _key,
           decoration: InputDecoration(
-            labelText: 'Cheie TomTom',
-            hintText: AppConfig.hasTomTom ? 'Activă' : 'Lipește cheia aici',
+            labelText: 'Cheie TomTom proprie (opțional)',
+            hintText: 'Inclusă deja în aplicație',
             prefixIcon: Icon(Icons.key_rounded, color: AppConfig.hasTomTom ? HM.crew : HM.jam),
           ),
           onChanged: (v) => setState(() => AppConfig.tomtomKey = v),

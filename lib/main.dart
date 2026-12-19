@@ -6,6 +6,7 @@ import 'core/models.dart';
 import 'core/store.dart';
 import 'core/theme.dart';
 import 'services/location.dart';
+import 'services/road_warner.dart';
 import 'screens/map_screen.dart';
 import 'screens/onboarding.dart';
 import 'screens/places_screen.dart';
@@ -36,6 +37,7 @@ class _HartaMeaAppState extends State<HartaMeaApp> {
   @override
   void initState() {
     super.initState();
+    RoadWarner.i.start();
     if (_onboarded) LocationHub.i.start();
   }
 

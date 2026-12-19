@@ -48,8 +48,7 @@ class RoundBadge extends StatelessWidget {
       decoration: BoxDecoration(
         color: HM.asphalt,
         shape: BoxShape.circle,
-        border: Border.all(color: color, width: 2.2),
-        boxShadow: [BoxShadow(color: color.withValues(alpha: 0.35), blurRadius: 10)],
+        border: Border.all(color: color, width: size < 26 ? 1.6 : 2.2),
       ),
       child: Icon(icon, color: color, size: size * 0.55),
     );
@@ -250,5 +249,47 @@ class PlaceCard extends StatelessWidget {
         ]),
       ),
     );
+  }
+}
+
+/// Eticheta unei curse pe hartă: ora/șoferul la start, destinația la final.
+class RideFlag extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final bool start;
+  const RideFlag({super.key, required this.title, required this.subtitle, required this.start});
+  @override
+  Widget build(BuildContext context) {
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Container(
+        constraints: const BoxConstraints(maxWidth: 150),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        decoration: BoxDecoration(
+          color: start ? HM.crew : HM.asphalt,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: HM.crew, width: 2),
+        ),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w900, color: start ? Colors.black : HM.crew, height: 1.1)),
+          Text(subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: start ? Colors.black87 : HM.textDim, height: 1.1)),
+        ]),
+      ),
+      Container(width: 2, height: 8, color: HM.crew),
+      Container(
+        width: 12,
+        height: 12,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: start ? HM.asphalt : HM.crew,
+          border: Border.all(color: HM.crew, width: 3),
+        ),
+      ),
+    ]);
   }
 }

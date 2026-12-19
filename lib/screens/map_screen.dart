@@ -13,7 +13,9 @@ import '../core/theme.dart';
 import '../services/geo_api.dart';
 import '../services/location.dart';
 import '../services/navigator.dart';
+import '../services/road_warner.dart';
 import '../widgets/map_pins.dart';
+import '../widgets/spot_sheet.dart';
 import 'place_editor.dart';
 import 'search_screen.dart';
 
@@ -27,13 +29,14 @@ class MapScreen extends StatefulWidget {
   State<MapScreen> createState() => MapScreenState();
 }
 
-class MapScreenState extends State<MapScreen> {
+class MapScreenState extends State<MapScreen> with TickerProviderStateMixin {
   final _map = MapController();
   bool _ready = false;
   bool _follow = true;
 
   Spot? _target;
   List<RouteOption> _options = [];
+  final List<Spot> _stops = [];
   int _chosen = 0;
   bool _loadingRoutes = false;
 
@@ -53,6 +56,7 @@ class MapScreenState extends State<MapScreen> {
     super.initState();
     loc.addListener(_onLocation);
     nav.addListener(_rebuild);
+    RoadWarner.i.addListener(_rebuild);
     Store.i.addListener(_rebuild);
     _incTimer = Timer.periodic(const Duration(minutes: 3), (_) => _loadIncidents());
   }
@@ -61,9 +65,11 @@ class MapScreenState extends State<MapScreen> {
   void dispose() {
     loc.removeListener(_onLocation);
     nav.removeListener(_rebuild);
+    RoadWarner.i.removeListener(_rebuild);
     Store.i.removeListener(_rebuild);
     _incTimer?.cancel();
     _cameraDebounce?.cancel();
+    _camAnim?.dispose();
     super.dispose();
   }
 
@@ -77,12 +83,43 @@ class MapScreenState extends State<MapScreen> {
     if (here != null && _ready && (_follow || nav.active)) {
       final z = nav.active ? _navZoom() : math.max(_map.camera.zoom, 14.0);
       if (nav.active && loc.heading >= 0) {
-        _map.moveAndRotate(_ahead(here, loc.heading), z, -loc.heading);
+        _animateCamera(_ahead(here, loc.heading), z, -loc.heading);
       } else {
-        _map.move(here, z);
+        _animateCamera(here, z, _map.camera.rotation);
       }
     }
     setState(() {});
+  }
+
+  AnimationController? _camAnim;
+
+  /// Mișcare lină a camerei, în loc de salturi.
+  void _animateCamera(LatLng to, double zoom, double rotation, {int ms = 950}) {
+    if (!_ready) return;
+    _camAnim?.stop();
+    _camAnim?.dispose();
+    final from = _map.camera.center;
+    final z0 = _map.camera.zoom;
+    final r0 = _map.camera.rotation;
+    var dr = rotation - r0;
+    while (dr > 180) {
+      dr -= 360;
+    }
+    while (dr < -180) {
+      dr += 360;
+    }
+    final c = AnimationController(vsync: this, duration: Duration(milliseconds: ms));
+    _camAnim = c;
+    final curve = CurvedAnimation(parent: c, curve: Curves.easeOutCubic);
+    c.addListener(() {
+      final t = curve.value;
+      _map.moveAndRotate(
+        LatLng(from.latitude + (to.latitude - from.latitude) * t, from.longitude + (to.longitude - from.longitude) * t),
+        z0 + (zoom - z0) * t,
+        r0 + dr * t,
+      );
+    });
+    c.forward();
   }
 
   double _navZoom() {
@@ -110,8 +147,7 @@ class MapScreenState extends State<MapScreen> {
       _target = s;
       _options = [];
       _chosen = 0;
-      _pois = [];
-      _poiCat = null;
+      _stops.clear();
     });
     focus(s.point);
   }
@@ -127,7 +163,7 @@ class MapScreenState extends State<MapScreen> {
       return;
     }
     setState(() => _loadingRoutes = true);
-    final opts = await GeoApi.routes(here, t.point, heading: loc.heading);
+    final opts = await GeoApi.routes(here, t.point, heading: loc.heading, via: _stops.map((e) => e.point).toList());
     if (!mounted) return;
     setState(() {
       _options = opts;
@@ -151,7 +187,7 @@ class MapScreenState extends State<MapScreen> {
     if (t == null || _options.isEmpty) return;
     HapticFeedback.mediumImpact();
     _follow = true;
-    await nav.start(t, _options[_chosen]);
+    await nav.start(t, _options[_chosen], via: [..._stops]);
     setState(() {
       _options = [];
     });
@@ -172,10 +208,62 @@ class MapScreenState extends State<MapScreen> {
     });
   }
 
+  /// Fișa unui loc: Pornește / Adaugă oprire / Salvează.
+  Future<void> openSpot(Spot s) async {
+    final canStop = nav.active || _target != null;
+    final action = await SpotSheet.show(context, s, canAddStop: canStop);
+    if (!mounted || action == null) return;
+    switch (action) {
+      case SpotAction.go:
+        if (nav.active) nav.stop();
+        await planTo(s);
+        await _computeRoutes();
+        if (_options.isNotEmpty) await _startNav();
+      case SpotAction.stop:
+        await addStop(s);
+      case SpotAction.save:
+        await PlaceEditor.open(
+            context, SavedPlace(id: newId(), name: s.name, address: s.address, point: s.point, by: AppConfig.driverName));
+    }
+  }
+
+  Future<void> addStop(Spot s) async {
+    if (nav.active) {
+      final ok = await nav.addStop(s);
+      _toast(ok ? 'Oprire adăugată: ${s.name}' : 'Nu am putut adăuga oprirea.');
+      return;
+    }
+    if (_target == null) {
+      await planTo(s);
+      await _computeRoutes();
+      return;
+    }
+    setState(() => _stops.add(s));
+    await _computeRoutes();
+    _toast('Oprire adăugată: ${s.name}');
+  }
+
+  bool _tapBusy = false;
+
+  /// Atingi un magazin, o benzinărie... pe hartă: se deschide fișa lui.
+  Future<void> _tapMap(LatLng p) async {
+    if (_tapBusy || nav.active) return;
+    _tapBusy = true;
+    try {
+      final poi = await GeoApi.poiAt(p);
+      if (!mounted) return;
+      if (poi != null) {
+        await openSpot(poi);
+      }
+    } finally {
+      _tapBusy = false;
+    }
+  }
+
   // ------------------------------------------------------------ trafic & POI
 
   Future<void> _loadIncidents() async {
-    if (!_ready || !AppConfig.incidentsOn || !AppConfig.hasTomTom) {
+    if (!_ready || !AppConfig.incidentsOn || !AppConfig.hasTomTom || _map.camera.zoom < 8.5) {
       if (_incidents.isNotEmpty) setState(() => _incidents = []);
       return;
     }
@@ -255,7 +343,7 @@ class MapScreenState extends State<MapScreen> {
 
   List<Widget> _tileLayers() {
     final key = AppConfig.tomtomKey;
-    final style = AppConfig.mapStyle;
+    final style = AppConfig.effectiveStyle;
     final layers = <Widget>[];
     if (key.isNotEmpty) {
       final url = switch (style) {
@@ -263,7 +351,14 @@ class MapScreenState extends State<MapScreen> {
         'day' => 'https://api.tomtom.com/map/1/tile/basic/main/{z}/{x}/{y}.png?key=$key&tileSize=256',
         _ => 'https://api.tomtom.com/map/1/tile/basic/night/{z}/{x}/{y}.png?key=$key&tileSize=256',
       };
-      layers.add(TileLayer(urlTemplate: url, userAgentPackageName: 'com.hartamea.hartamea', maxNativeZoom: style == 'sat' ? 19 : 22));
+      layers.add(TileLayer(
+        urlTemplate: url,
+        userAgentPackageName: 'com.hartamea.hartamea',
+        maxNativeZoom: style == 'sat' ? 19 : 22,
+        keepBuffer: 4,
+        panBuffer: 1,
+        tileDisplay: const TileDisplay.fadeIn(duration: Duration(milliseconds: 120)),
+      ));
       if (style == 'sat') {
         layers.add(TileLayer(
           urlTemplate: 'https://api.tomtom.com/map/1/tile/hybrid/main/{z}/{x}/{y}.png?key=$key&tileSize=256',
@@ -273,7 +368,7 @@ class MapScreenState extends State<MapScreen> {
       if (AppConfig.trafficOn) {
         layers.add(TileLayer(
           urlTemplate:
-              'https://api.tomtom.com/traffic/map/4/tile/flow/${style == 'day' ? 'relative0' : 'relative0-dark'}/{z}/{x}/{y}.png?key=$key&thickness=6',
+              'https://api.tomtom.com/traffic/map/4/tile/flow/${style == 'night' ? 'relative0-dark' : 'relative0'}/{z}/{x}/{y}.png?key=$key&thickness=6',
           userAgentPackageName: 'com.hartamea.hartamea',
         ));
       }
@@ -292,7 +387,13 @@ class MapScreenState extends State<MapScreen> {
     final out = <Polyline>[];
     for (final r in Store.i.rides) {
       if (r.path.length > 1) {
-        out.add(Polyline(points: r.path, strokeWidth: 3, color: HM.crew.withValues(alpha: 0.55)));
+        out.add(Polyline(
+          points: r.path,
+          strokeWidth: 6,
+          color: HM.crew,
+          borderStrokeWidth: 2.5,
+          borderColor: const Color(0xFF0B6B3A),
+        ));
       }
     }
     if (!nav.active) {
@@ -330,8 +431,20 @@ class MapScreenState extends State<MapScreen> {
   List<Marker> _markers() {
     final m = <Marker>[];
     for (final r in Store.i.rides) {
-      m.add(Marker(point: r.from.point, width: 22, height: 22, child: const RideDot(start: true)));
-      m.add(Marker(point: r.to.point, width: 22, height: 22, child: const RideDot(start: false)));
+      m.add(Marker(
+        point: r.from.point,
+        width: 150,
+        height: 66,
+        alignment: Alignment.topCenter,
+        child: RideFlag(title: fmtClock(r.when), subtitle: r.driver.isEmpty ? 'Start' : r.driver, start: true),
+      ));
+      m.add(Marker(
+        point: r.to.point,
+        width: 150,
+        height: 66,
+        alignment: Alignment.topCenter,
+        child: RideFlag(title: r.to.name, subtitle: 'Predare', start: false),
+      ));
     }
     for (final p in Store.i.places) {
       m.add(Marker(
@@ -342,30 +455,45 @@ class MapScreenState extends State<MapScreen> {
         child: GestureDetector(onTap: () => _openPlace(p), child: const PlacePin()),
       ));
     }
-    for (final i in _incidents) {
-      m.add(Marker(
-        point: i.point,
-        width: 30,
-        height: 30,
-        child: GestureDetector(onTap: () => _showIncident(i), child: RoundBadge(icon: i.icon, color: i.color, size: 30)),
-      ));
+    if (_ready && _map.camera.zoom >= 8.5) {
+      for (final i in _visibleIncidents()) {
+        m.add(Marker(
+          point: i.point,
+          width: 22,
+          height: 22,
+          child: GestureDetector(onTap: () => _showIncident(i), child: RoundBadge(icon: i.icon, color: i.color, size: 22)),
+        ));
+      }
     }
     for (final a in Store.i.alerts) {
       m.add(Marker(
         point: a.point,
-        width: 36,
-        height: 36,
-        child: GestureDetector(onTap: () => _showAlert(a), child: RoundBadge(icon: a.kind.icon, color: a.kind.color, size: 36)),
+        width: 28,
+        height: 28,
+        child: GestureDetector(onTap: () => _showAlert(a), child: RoundBadge(icon: a.kind.icon, color: a.kind.color, size: 28)),
       ));
     }
     for (final s in _pois) {
       m.add(Marker(
         point: s.point,
-        width: 32,
-        height: 32,
+        width: 26,
+        height: 26,
         child: GestureDetector(
-          onTap: () => planTo(s),
-          child: RoundBadge(icon: poiIcon(_poiCat?.icon ?? ''), color: HM.info, size: 32),
+          onTap: () => openSpot(s),
+          child: RoundBadge(icon: poiIcon(_poiCat?.icon ?? ''), color: HM.info, size: 26),
+        ),
+      ));
+    }
+    final stops = nav.active ? nav.stops : _stops;
+    for (var k = 0; k < stops.length; k++) {
+      m.add(Marker(
+        point: stops[k].point,
+        width: 26,
+        height: 26,
+        child: Container(
+          decoration: BoxDecoration(color: HM.signal, shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 2)),
+          alignment: Alignment.center,
+          child: Text('${k + 1}', style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w900, fontSize: 12)),
         ),
       ));
     }
@@ -392,6 +520,21 @@ class MapScreenState extends State<MapScreen> {
       ));
     }
     return m;
+  }
+
+  /// Cel mult 40 de incidente, cele mai apropiate de centru sau de traseu.
+  List<Incident> _visibleIncidents() {
+    if (_incidents.isEmpty) return const [];
+    final route = nav.active ? nav.route : (_options.isNotEmpty ? _options[_chosen] : null);
+    Iterable<Incident> list = _incidents;
+    if (route != null && route.points.length > 1) {
+      final step = math.max(1, route.points.length ~/ 200);
+      final sample = [for (var k = 0; k < route.points.length; k += step) route.points[k]];
+      list = list.where((i) => sample.any((p) => meters(p, i.point) < 400));
+    }
+    final c = _map.camera.center;
+    final sorted = list.toList()..sort((a, b) => meters(c, a.point).compareTo(meters(c, b.point)));
+    return sorted.take(40).toList();
   }
 
   void _openPlace(SavedPlace p) {
@@ -429,8 +572,6 @@ class MapScreenState extends State<MapScreen> {
             const SizedBox(height: 6),
             Text('Întârziere: +${fmtDuration(i.delaySeconds)}', style: const TextStyle(color: HM.jam, fontWeight: FontWeight.w700)),
           ],
-          const SizedBox(height: 6),
-          Text('Sursa: TomTom Traffic, live', style: Theme.of(ctx).textTheme.bodySmall),
         ]),
       ),
     );
@@ -512,6 +653,8 @@ class MapScreenState extends State<MapScreen> {
             Text('Hartă', style: Theme.of(ctx).textTheme.titleLarge),
             const SizedBox(height: 14),
             Row(children: [
+              style('auto', 'Automat', Icons.brightness_auto_rounded),
+              const SizedBox(width: 10),
               style('night', 'Noapte', Icons.dark_mode_rounded),
               const SizedBox(width: 10),
               style('day', 'Zi', Icons.light_mode_rounded),
@@ -557,6 +700,7 @@ class MapScreenState extends State<MapScreen> {
   Widget build(BuildContext context) {
     final top = MediaQuery.of(context).padding.top;
     final navigating = nav.active;
+    HM.lightMap = AppConfig.effectiveStyle != 'night';
     return Scaffold(
       body: Stack(children: [
         FlutterMap(
@@ -572,6 +716,7 @@ class MapScreenState extends State<MapScreen> {
               _loadIncidents();
             },
             onLongPress: (_, p) => _report(p),
+            onTap: (_, p) => _tapMap(p),
             onPositionChanged: (camera, hasGesture) {
               if (hasGesture && _follow && !navigating) setState(() => _follow = false);
               _cameraDebounce?.cancel();
@@ -626,6 +771,16 @@ class MapScreenState extends State<MapScreen> {
           ),
 
         if (navigating) Positioned(left: 12, right: 12, top: top + 8, child: _NavBanner(nav: nav)),
+
+        if (RoadWarner.i.current != null)
+          Positioned(
+            left: 12,
+            right: 12,
+            top: top + (navigating ? 112 : 122),
+            child: _HazardCard(h: RoadWarner.i.current!, onClose: RoadWarner.i.dismiss),
+          ),
+        if (RoadWarner.i.askAbout != null)
+          Positioned(left: 12, right: 12, top: top + (navigating ? 112 : 122), child: _AskCard(h: RoadWarner.i.askAbout!)),
 
         // Butoane dreapta
         Positioned(
@@ -685,27 +840,27 @@ class MapScreenState extends State<MapScreen> {
 
 class _SearchPill extends StatelessWidget {
   final VoidCallback onTap;
-  const _SearchPill({required this.onTap});
+  _SearchPill({required this.onTap});
   @override
   Widget build(BuildContext context) {
     final name = AppConfig.driverName;
     return Material(
-      color: HM.surface,
+      color: HM.panel,
       elevation: 10,
-      shadowColor: Colors.black54,
+      shadowColor: HM.panelShadow,
       borderRadius: BorderRadius.circular(18),
       child: InkWell(
         borderRadius: BorderRadius.circular(18),
         onTap: onTap,
         child: Container(
           height: 56,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: HM.line)),
+          padding: EdgeInsets.symmetric(horizontal: 16),
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: HM.panelLine)),
           child: Row(children: [
-            const Icon(Icons.search_rounded, color: HM.signal),
-            const SizedBox(width: 12),
-            const Expanded(
-              child: Text('Unde mergi?', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: HM.textDim)),
+            Icon(Icons.search_rounded, color: HM.signal),
+            SizedBox(width: 12),
+            Expanded(
+              child: Text('Unde mergi?', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: HM.panelDim)),
             ),
             Initials(name: name.isEmpty ? '?' : name, color: HM.signal, size: 34),
           ]),
@@ -720,23 +875,23 @@ class _Chip extends StatelessWidget {
   final IconData icon;
   final bool on;
   final VoidCallback onTap;
-  const _Chip({required this.label, required this.icon, required this.on, required this.onTap});
+  _Chip({required this.label, required this.icon, required this.on, required this.onTap});
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
-        padding: const EdgeInsets.symmetric(horizontal: 12),
+        duration: Duration(milliseconds: 160),
+        padding: EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
-          color: on ? HM.info : HM.surface.withValues(alpha: 0.94),
+          color: on ? HM.info : HM.panel.withValues(alpha: 0.94),
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: on ? HM.info : HM.line),
+          border: Border.all(color: on ? HM.info : HM.panelLine),
         ),
         child: Row(children: [
           Icon(icon, size: 16, color: on ? Colors.black : HM.info),
-          const SizedBox(width: 6),
-          Text(label, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: on ? Colors.black : HM.text)),
+          SizedBox(width: 6),
+          Text(label, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: on ? Colors.black : HM.panelText)),
         ]),
       ),
     );
@@ -746,19 +901,19 @@ class _Chip extends StatelessWidget {
 class _RoundBtn extends StatelessWidget {
   final IconData icon;
   final VoidCallback onTap;
-  final Color color;
-  const _RoundBtn({required this.icon, required this.onTap, this.color = HM.text});
+  final Color? color;
+  _RoundBtn({required this.icon, required this.onTap, this.color});
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: HM.surface,
+      color: HM.panel,
       elevation: 8,
-      shadowColor: Colors.black54,
-      shape: const CircleBorder(side: BorderSide(color: HM.line)),
+      shadowColor: HM.panelShadow,
+      shape: CircleBorder(side: BorderSide(color: HM.panelLine)),
       child: InkWell(
-        customBorder: const CircleBorder(),
+        customBorder: CircleBorder(),
         onTap: onTap,
-        child: SizedBox(width: 50, height: 50, child: Icon(icon, color: color)),
+        child: SizedBox(width: 50, height: 50, child: Icon(icon, color: color ?? HM.panelText)),
       ),
     );
   }
@@ -766,21 +921,21 @@ class _RoundBtn extends StatelessWidget {
 
 class _Speed extends StatelessWidget {
   final double kmh;
-  const _Speed({required this.kmh});
+  _Speed({required this.kmh});
   @override
   Widget build(BuildContext context) {
     return Container(
       width: 62,
       height: 62,
       decoration: BoxDecoration(
-        color: HM.surface,
+        color: HM.panel,
         shape: BoxShape.circle,
-        border: Border.all(color: HM.line, width: 1.2),
-        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
+        border: Border.all(color: HM.panelLine, width: 1.2),
+        boxShadow: [BoxShadow(color: HM.panelShadow, blurRadius: 12)],
       ),
       child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        Text('${kmh.round()}', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w900, height: 1)),
-        const Text('km/h', style: TextStyle(fontSize: 10, color: HM.textDim, fontWeight: FontWeight.w700)),
+        Text('${kmh.round()}', style: TextStyle(fontSize: 21, fontWeight: FontWeight.w900, height: 1)),
+        Text('km/h', style: TextStyle(fontSize: 10, color: HM.panelDim, fontWeight: FontWeight.w700)),
       ]),
     );
   }
@@ -796,7 +951,7 @@ class _RoutePanel extends StatelessWidget {
   final VoidCallback onStart;
   final VoidCallback onClose;
   final VoidCallback onSave;
-  const _RoutePanel({
+  _RoutePanel({
     required this.target,
     required this.options,
     required this.chosen,
@@ -812,38 +967,38 @@ class _RoutePanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final bottom = MediaQuery.of(context).padding.bottom;
     return Container(
-      margin: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+      margin: EdgeInsets.fromLTRB(10, 0, 10, 10),
       padding: EdgeInsets.fromLTRB(18, 16, 18, 16 + bottom * 0.3),
       decoration: BoxDecoration(
-        color: HM.surface,
+        color: HM.panel,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: HM.line),
-        boxShadow: const [BoxShadow(color: Colors.black87, blurRadius: 24, offset: Offset(0, 8))],
+        border: Border.all(color: HM.panelLine),
+        boxShadow: [BoxShadow(color: Colors.black87, blurRadius: 24, offset: Offset(0, 8))],
       ),
       child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(target.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleLarge),
+              Text(target.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleLarge?.copyWith(color: HM.panelText)),
               if (target.address.isNotEmpty)
-                Text(target.address, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
+                Text(target.address, maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall?.copyWith(color: HM.panelDim)),
             ]),
           ),
-          IconButton(onPressed: onSave, icon: const Icon(Icons.bookmark_add_outlined), tooltip: 'Salvează locul'),
-          IconButton(onPressed: onClose, icon: const Icon(Icons.close_rounded)),
+          IconButton(onPressed: onSave, icon: Icon(Icons.bookmark_add_outlined, color: HM.panelText), tooltip: 'Salvează locul'),
+          IconButton(onPressed: onClose, icon: Icon(Icons.close_rounded, color: HM.panelText)),
         ]),
-        const SizedBox(height: 12),
+        SizedBox(height: 12),
         if (loading)
-          const Padding(
+          Padding(
             padding: EdgeInsets.symmetric(vertical: 22),
             child: Center(child: CircularProgressIndicator()),
           )
         else if (options.isEmpty)
           FilledButton.icon(
             onPressed: onRoutes,
-            icon: const Icon(Icons.alt_route_rounded),
-            label: const Text('Arată traseele'),
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+            icon: Icon(Icons.alt_route_rounded),
+            label: Text('Arată traseele'),
+            style: FilledButton.styleFrom(minimumSize: Size.fromHeight(52)),
           )
         else ...[
           SizedBox(
@@ -851,16 +1006,16 @@ class _RoutePanel extends StatelessWidget {
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: options.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 10),
+              separatorBuilder: (_, __) => SizedBox(width: 10),
               itemBuilder: (_, k) => _RouteCard(option: options[k], selected: k == chosen, onTap: () => onChoose(k)),
             ),
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: 14),
           FilledButton.icon(
             onPressed: onStart,
-            icon: const Icon(Icons.navigation_rounded),
-            label: const Text('Pornește'),
-            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(54)),
+            icon: Icon(Icons.navigation_rounded),
+            label: Text('Pornește'),
+            style: FilledButton.styleFrom(minimumSize: Size.fromHeight(54)),
           ),
         ],
       ]),
@@ -872,33 +1027,33 @@ class _RouteCard extends StatelessWidget {
   final RouteOption option;
   final bool selected;
   final VoidCallback onTap;
-  const _RouteCard({required this.option, required this.selected, required this.onTap});
+  _RouteCard({required this.option, required this.selected, required this.onTap});
   @override
   Widget build(BuildContext context) {
     final delay = option.trafficDelaySeconds;
     return GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+        duration: Duration(milliseconds: 160),
         width: 150,
-        padding: const EdgeInsets.all(12),
+        padding: EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: selected ? HM.signal.withValues(alpha: 0.13) : HM.surfaceHigh,
+          color: selected ? HM.signal.withValues(alpha: 0.13) : HM.panelHigh,
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: selected ? HM.signal : HM.line, width: selected ? 1.6 : 1),
+          border: Border.all(color: selected ? HM.signal : HM.panelLine, width: selected ? 1.6 : 1),
         ),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(fmtDuration(option.travelSeconds),
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: selected ? HM.signal : HM.text, letterSpacing: -0.4)),
-          const SizedBox(height: 2),
-          Text('${fmtDistance(option.lengthMeters)} · sosire ${fmtClock(option.arrival)}', style: Theme.of(context).textTheme.bodySmall),
-          const Spacer(),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: selected ? HM.signal : HM.panelText, letterSpacing: -0.4)),
+          SizedBox(height: 2),
+          Text('${fmtDistance(option.lengthMeters)} · sosire ${fmtClock(option.arrival)}', style: Theme.of(context).textTheme.bodySmall?.copyWith(color: HM.panelDim)),
+          Spacer(),
           if (!option.hasTraffic)
-            const Text('fără trafic live', style: TextStyle(fontSize: 11.5, color: HM.textDim))
+            Text('fără trafic live', style: TextStyle(fontSize: 11.5, color: HM.panelDim))
           else if (delay > 60)
-            Text('+${fmtDuration(delay)} din trafic', style: const TextStyle(fontSize: 11.5, color: HM.jam, fontWeight: FontWeight.w700))
+            Text('+${fmtDuration(delay)} din trafic', style: TextStyle(fontSize: 11.5, color: HM.jam, fontWeight: FontWeight.w700))
           else
-            const Text('drum liber', style: TextStyle(fontSize: 11.5, color: HM.crew, fontWeight: FontWeight.w700)),
+            Text('drum liber', style: TextStyle(fontSize: 11.5, color: HM.crew, fontWeight: FontWeight.w700)),
         ]),
       ),
     );
@@ -907,16 +1062,16 @@ class _RouteCard extends StatelessWidget {
 
 class _NavBanner extends StatelessWidget {
   final TurnByTurn nav;
-  const _NavBanner({required this.nav});
+  _NavBanner({required this.nav});
   @override
   Widget build(BuildContext context) {
     final m = nav.next;
     return Container(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      padding: EdgeInsets.fromLTRB(16, 14, 16, 14),
       decoration: BoxDecoration(
         color: HM.signal,
         borderRadius: BorderRadius.circular(22),
-        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 18, offset: Offset(0, 6))],
+        boxShadow: [BoxShadow(color: HM.panelShadow, blurRadius: 18, offset: Offset(0, 6))],
       ),
       child: Row(children: [
         Container(
@@ -925,16 +1080,16 @@ class _NavBanner extends StatelessWidget {
           decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(16)),
           child: Icon(maneuverIcon(m?.kind ?? '', m?.text ?? ''), color: Colors.black, size: 34),
         ),
-        const SizedBox(width: 14),
+        SizedBox(width: 14),
         Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(nav.rerouting ? 'Recalculez…' : fmtDistance(nav.distToNext),
-                style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: Colors.black, letterSpacing: -0.6, height: 1.05)),
-            const SizedBox(height: 2),
+                style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: Colors.black, letterSpacing: -0.6, height: 1.05)),
+            SizedBox(height: 2),
             Text(m?.text ?? 'Continuați pe traseu',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.black87)),
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.black87)),
           ]),
         ),
       ]),
@@ -945,26 +1100,26 @@ class _NavBanner extends StatelessWidget {
 class _NavFooter extends StatelessWidget {
   final TurnByTurn nav;
   final VoidCallback onEnd;
-  const _NavFooter({required this.nav, required this.onEnd});
+  _NavFooter({required this.nav, required this.onEnd});
   @override
   Widget build(BuildContext context) {
     final bottom = MediaQuery.of(context).padding.bottom;
     final eta = DateTime.now().add(Duration(seconds: nav.remainingSeconds));
     return Container(
       margin: EdgeInsets.fromLTRB(10, 0, 10, 10 + bottom * 0.3),
-      padding: const EdgeInsets.fromLTRB(20, 14, 12, 14),
+      padding: EdgeInsets.fromLTRB(20, 14, 12, 14),
       decoration: BoxDecoration(
-        color: HM.surface,
+        color: HM.panel,
         borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: HM.line),
-        boxShadow: const [BoxShadow(color: Colors.black87, blurRadius: 20)],
+        border: Border.all(color: HM.panelLine),
+        boxShadow: [BoxShadow(color: Colors.black87, blurRadius: 20)],
       ),
       child: Row(children: [
         Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(fmtClock(eta), style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: HM.crew, letterSpacing: -0.5)),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(fmtClock(eta), style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: HM.crew, letterSpacing: -0.5)),
             Text('${fmtDuration(nav.remainingSeconds)} · ${fmtDistance(nav.remaining)}',
-                style: const TextStyle(color: HM.textDim, fontWeight: FontWeight.w600)),
+                style: TextStyle(color: HM.panelDim, fontWeight: FontWeight.w600)),
           ]),
         ),
         IconButton(
@@ -972,13 +1127,13 @@ class _NavFooter extends StatelessWidget {
             AppConfig.voiceOn = !AppConfig.voiceOn;
             (context as Element).markNeedsBuild();
           },
-          icon: Icon(AppConfig.voiceOn ? Icons.volume_up_rounded : Icons.volume_off_rounded),
+          icon: Icon(AppConfig.voiceOn ? Icons.volume_up_rounded : Icons.volume_off_rounded, color: HM.panelText),
         ),
-        const SizedBox(width: 4),
+        SizedBox(width: 4),
         FilledButton(
           onPressed: onEnd,
-          style: FilledButton.styleFrom(backgroundColor: HM.alert, foregroundColor: Colors.white, minimumSize: const Size(86, 50)),
-          child: const Text('Stop'),
+          style: FilledButton.styleFrom(backgroundColor: HM.alert, foregroundColor: Colors.white, minimumSize: Size(86, 50)),
+          child: Text('Stop'),
         ),
       ]),
     );
@@ -1041,6 +1196,83 @@ class _ReportSheet extends StatelessWidget {
           ),
         ]),
       ]),
+    );
+  }
+}
+
+
+class _HazardCard extends StatelessWidget {
+  final Hazard h;
+  final VoidCallback onClose;
+  const _HazardCard({required this.h, required this.onClose});
+  @override
+  Widget build(BuildContext context) {
+    final c = h.kind.color;
+    final progress = (1 - (h.distance / 1200)).clamp(0.05, 1.0);
+    return Material(
+      color: HM.panel,
+      elevation: 10,
+      shadowColor: HM.panelShadow,
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+        decoration: BoxDecoration(borderRadius: BorderRadius.circular(20), border: Border.all(color: c, width: 2)),
+        child: Row(children: [
+          Container(
+            width: 50,
+            height: 50,
+            decoration: BoxDecoration(color: c, shape: BoxShape.circle),
+            child: Icon(h.kind.icon, color: Colors.black, size: 28),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(h.label, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: HM.panelText)),
+              Text(fmtDistance(h.distance),
+                  style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: c, letterSpacing: -0.6, height: 1.1)),
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(value: progress, minHeight: 5, color: c, backgroundColor: HM.panelHigh),
+              ),
+            ]),
+          ),
+          IconButton(onPressed: onClose, icon: Icon(Icons.close_rounded, color: HM.panelDim)),
+        ]),
+      ),
+    );
+  }
+}
+
+class _AskCard extends StatelessWidget {
+  final Hazard h;
+  const _AskCard({required this.h});
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: HM.panel,
+      elevation: 10,
+      shadowColor: HM.panelShadow,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(children: [
+          RoundBadge(icon: h.kind.icon, color: h.kind.color, size: 40),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text('${h.label} mai e acolo?', style: TextStyle(fontWeight: FontWeight.w800, color: HM.panelText, fontSize: 15)),
+          ),
+          TextButton(
+            onPressed: () => RoadWarner.i.answer(false),
+            child: const Text('Nu', style: TextStyle(fontWeight: FontWeight.w800, color: HM.alert)),
+          ),
+          FilledButton(
+            onPressed: () => RoadWarner.i.answer(true),
+            style: FilledButton.styleFrom(minimumSize: const Size(64, 42)),
+            child: const Text('Da'),
+          ),
+        ]),
+      ),
     );
   }
 }

@@ -15,7 +15,12 @@ class Spot {
   final LatLng point;
   final String category;
   final double? distanceMeters;
-  const Spot(this.name, this.address, this.point, {this.category = '', this.distanceMeters});
+  final String phone;
+  final String url;
+  final String hours;
+  final bool? openNow;
+  const Spot(this.name, this.address, this.point,
+      {this.category = '', this.distanceMeters, this.phone = '', this.url = '', this.hours = '', this.openNow});
 
   Map<String, dynamic> toJson() => {'name': name, 'address': address, 'p': ll(point), 'cat': category};
   factory Spot.fromJson(Map<String, dynamic> j) =>
